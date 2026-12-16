@@ -15,6 +15,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT 许可证"></a>
 </p>
 
+> [!NOTE]
+> **仓库状态说明（独立维护分支）**
+>
+> 原上游仓库 [`panxuc/fcitx5-wetypex`](https://github.com/panxuc/fcitx5-wetypex) 已于 2026-12-14 宣布停止开发和维护，并清空了 `main` 分支历史与 GitHub Releases。
+>
+> 本仓库（`Shangshui0302/fcitx5-wetypex`）保留了原上游停更前最后提交 `4fa3532`（`2026-12-12`，`3.0.3.697-3`）的完整提交历史，现作为独立分支继续维护，主要面向自用与 NixOS flake 集成。原项目 MIT 许可证与第三方声明完整保留，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+>
+> 原上游 GitHub Releases 已不可用，当前建议通过本仓库的 NixOS flake（`github:Shangshui0302/fcitx5-wetypex`）或源码自行构建安装。本分支与原作者无隶属关系；如对本仓库内容存在疑问或权利通知，请直接通过本仓库维护者渠道联系。
+
 > [!IMPORTANT]
 > 可能包含微信输入法官方服务的遥测。
 
