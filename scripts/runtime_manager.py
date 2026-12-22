@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import platform
 import re
 import shutil
@@ -15,16 +16,16 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 import uuid
 import zipfile
+from xml.parsers.expat import ExpatError
 
-from runtime_catalog import DOWNLOAD_HOSTS, validate_url, download_archive
+from runtime_catalog import download_runtime_archive
 
+FONT_ASSET = 'fonts/fcitx5-wetypex-wechat.ttf'
 ASSETS = ('fcitx5-wetypex/ui', 'fcitx5-wetypex/voice/vad',
           'fcitx5/themes/wetypex-light', 'fcitx5/themes/wetypex-dark',
-          'fonts/fcitx5-wetypex-wechat.ttf')
+          FONT_ASSET)
 MANAGED_GENERATION = r'(?:[0-9]+(?:\.[0-9]+)+-(?:x86_64|arm64)-[0-9a-f]{12}|legacy-[0-9a-f]{32})'
 
 
@@ -40,6 +41,30 @@ def digest(path, algorithm='sha256'):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             value.update(block)
     return value.hexdigest()
+
+
+def archive_declared_version(path):
+    """Read bounded bundle metadata for diagnostics, never for acceptance."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            info = archive.getinfo('WeType.app/Contents/Info.plist')
+            if info.file_size > 256 * 1024:
+                return None
+            with archive.open(info) as stream:
+                data = plistlib.loads(stream.read(256 * 1024 + 1))
+    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile,
+            plistlib.InvalidFileException, ExpatError):
+        return None
+    if not isinstance(data, dict) or data.get('CFBundleIdentifier') != 'com.tencent.inputmethod.wetype':
+        return None
+    short = data.get('CFBundleShortVersionString')
+    build = data.get('CFBundleVersion')
+    if isinstance(short, str) and re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,9}){3}', short):
+        return short
+    if (isinstance(short, str) and re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,9}){2}', short)
+            and isinstance(build, str) and re.fullmatch(r'[0-9]{1,9}', build)):
+        return short + '.' + build
+    return None
 
 
 def read_json(path):
@@ -608,16 +633,10 @@ class RuntimeManager:
             return path
         if not download:
             raise ValueError('a required original archive is not cached: ' + package['version'])
-        validate_url(package['url'], DOWNLOAD_HOSTS)
-        class Redirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, request, fp, code, message, headers, newurl):
-                validate_url(newurl, DOWNLOAD_HOSTS, allow_cdn=True)
-                self.parent.archive_last_host = urllib.parse.urlsplit(newurl).hostname
-                return super().redirect_request(request, fp, code, message, headers, newurl)
         fd, temporary = tempfile.mkstemp(prefix='.download-', dir=self.cache)
         try:
             with os.fdopen(fd, 'wb') as output:
-                download_archive(urllib.request.build_opener(Redirect()), package['url'], output)
+                download_runtime_archive(package['url'], output)
                 output.flush()
                 os.fsync(output.fileno())
             if digest(temporary) != package['sha256']:
@@ -635,8 +654,20 @@ class RuntimeManager:
 
     def _cache_archive_locked(self, path):
         value = digest(path)
-        if value not in {row['sha256'] for row in self.catalog['archives'].values()}:
-            raise ValueError('archive has no supported SHA-256 compatibility profile')
+        archives = self.catalog['archives'].values()
+        if not any(row['sha256'] == value for row in archives):
+            declared = archive_declared_version(path)
+            supported = ', '.join(self.catalog['profiles'])
+            if declared and any(row['version'] == declared for row in archives):
+                raise ValueError(f'WeType ZIP declares {declared}, but its SHA-256 does not match the '
+                                 'pinned archive for that version. Check the file against the URL and SHA-256 '
+                                 'in runtime-profiles.json.')
+            if declared:
+                raise ValueError(f'WeType ZIP declares {declared}, which has no verified compatibility '
+                                 f'profile in this adapter. Supported versions: {supported}. '
+                                 'Use an adapter that supports this version or import a pinned archive.')
+            raise ValueError('File does not match a pinned WeType macOS ZIP and its version could not be '
+                             f'read. Supported versions: {supported}. Check the official archive type and SHA-256.')
         self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
         output = self.cache / (value + '.zip')
         if not output.is_file() or digest(output) != value:
@@ -754,10 +785,9 @@ class RuntimeManager:
     def stage(self, version=None, archive=None, download=False):
         with lock(self.setup_lock), lock(self.cache_lock, exclusive=False):
             if self.journal.exists():
-                with lock(self.use_lock, blocking=False), \
+                with self.activation_voice_lock(), lock(self.use_lock, blocking=False), \
                         lock(self.state / 'backend.lock', blocking=False), \
-                        lock(self.account / 'account.lock', blocking=False), \
-                        lock(self.state / 'voice/daemon.lock', blocking=False):
+                        lock(self.account / 'account.lock', blocking=False):
                     self.recover()
             self.check_existing_target()
             profile = self.profile(version)
@@ -859,29 +889,127 @@ class RuntimeManager:
         self.journal.unlink()
         sync_directory(self.root)
 
+    @contextlib.contextmanager
+    def activation_voice_lock(self):
+        path = self.state / 'voice/daemon.lock'
+        with contextlib.ExitStack() as locks:
+            try:
+                locks.enter_context(lock(path, blocking=False))
+            except BlockingIOError:
+                try:
+                    from voice_stream import quiesce_running_service
+                except ModuleNotFoundError as error:
+                    if error.name != 'voice_stream':
+                        raise
+                    raise BlockingIOError('voice daemon is still running') from error
+                if not quiesce_running_service():
+                    raise
+                # The acknowledgement precedes daemon cleanup and lock release.
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        locks.enter_context(lock(path, blocking=False))
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(.05)
+            yield
+
     def activate(self, rollback=False):
         if not rollback and not self.pending.exists() and not self.journal.exists():
-            return dict(changed=False, cleanup=self.cleanup(automatic=True), **self.status())
-        try:
-            with lock(self.setup_lock, blocking=False), lock(self.use_lock, blocking=False), \
-                    lock(self.state / 'backend.lock', blocking=False), \
-                    lock(self.account / 'account.lock', blocking=False), \
-                    lock(self.state / 'voice/daemon.lock', blocking=False):
+            font = self.target / 'assets' / FONT_ASSET
+            warnings = self.register_font(font) if font.is_file() else []
+            return dict(changed=False, warnings=warnings,
+                        cleanup=self.cleanup(automatic=True), **self.status())
+        with contextlib.ExitStack() as locks:
+            try:
+                locks.enter_context(lock(self.setup_lock, blocking=False))
+            except BlockingIOError:
+                return dict(changed=False, deferred=True, blocked_on='setup', **self.status())
+            blocked_on = 'voice'
+            try:
+                locks.enter_context(self.activation_voice_lock())
+                blocked_on = 'runtime'
+                for path in (self.use_lock, self.state / 'backend.lock', self.account / 'account.lock'):
+                    locks.enter_context(lock(path, blocking=False))
+            except BlockingIOError:
+                pending = read_json(self.pending)
+                if pending and pending.get('blocked_on') != blocked_on:
+                    pending['blocked_on'] = blocked_on
+                    atomic_json(self.pending, pending)
+                return dict(changed=False, deferred=True, blocked_on=blocked_on, **self.status())
+            self.recover()
+            try:
+                with lock(self.cache_lock, exclusive=False):
+                    result = self._activate_locked(rollback)
+                result['cleanup'] = self._auto_cleanup()
+                return result
+            except Exception as error:
                 self.recover()
-                try:
-                    with lock(self.cache_lock, exclusive=False):
-                        result = self._activate_locked(rollback)
-                    result['cleanup'] = self._auto_cleanup()
-                    return result
-                except Exception as error:
-                    self.recover()
-                    pending=read_json(self.pending)
-                    if pending:
-                        pending['error']=str(error)[:500]
-                        atomic_json(self.pending,pending)
+                pending = read_json(self.pending)
+                if pending:
+                    pending.pop('blocked_on', None)
+                    pending['error'] = str(error)[:500]
+                    atomic_json(self.pending, pending)
+                raise
+
+    def register_font(self, source):
+        # Declarative desktops may link the XDG fonts directory into a
+        # read-only store. Register our own data directory without changing it.
+        destinations = [self.data / FONT_ASSET,
+                        self.root / 'fonts' / Path(FONT_ASSET).name]
+        errors = []
+        for index, current in enumerate(destinations):
+            try:
+                if index:
+                    self.fontconfig_fallback()
+                if current.is_symlink() and current.resolve() == source.resolve():
+                    return []
+                current.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                point(current, source, self.store / ('asset-' + uuid.uuid4().hex))
+            except OSError as error:
+                errors.append(str(error))
+                continue
+            try:
+                subprocess.run(['fc-cache', '-f', str(current.parent)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=30, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return []
+        warning = ('Original WeChat emoticon font could not be registered; '
+                   'text labels remain available. Font: ' + str(source) +
+                   '; ' + '; '.join(errors))
+        print(warning, file=sys.stderr)
+        return [warning]
+
+    def fontconfig_fallback(self):
+        config = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / \
+            'fontconfig/conf.d/99-fcitx5-wetypex.conf'
+        content = ('<?xml version="1.0"?>\n'
+                   '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+                   '<!-- WeTypeX: user-owned fallback for immutable font directories. -->\n'
+                   '<fontconfig><dir prefix="xdg">fcitx5-wetypex/fonts</dir></fontconfig>\n').encode()
+        if config.exists() or config.is_symlink():
+            if config.read_bytes() != content:
+                raise FileExistsError('preserving existing font configuration: ' + str(config))
+            return
+        config.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix='.wetypex-font-', dir=config.parent)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                output.write(content)
+                output.flush()
+                os.fsync(output.fileno())
+            # Publish without replacing a concurrently created user file.
+            try:
+                os.link(temporary, config)
+            except FileExistsError:
+                if config.read_bytes() != content:
                     raise
-        except BlockingIOError:
-            return dict(changed=False, deferred=True, **self.status())
+        finally:
+            os.unlink(temporary)
 
     def _activate_locked(self,rollback):
         self.check_existing_target()
@@ -972,6 +1100,25 @@ class RuntimeManager:
                     ready,error = self.validator(previous_runtime,Path(directory),reverse)
                     if not ready or before.get('hotword_sha256') != reverse.get('hotword_sha256'):
                         raise ValueError(error or 'previous runtime cannot read upgraded common phrases')
+        warnings = []
+        assets = []
+        for relative in ASSETS:
+            if relative == FONT_ASSET or not (target / 'assets' / relative).exists():
+                continue
+            current = self.data / relative
+            try:
+                current.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if not os.access(current.parent, os.W_OK | os.X_OK):
+                    raise PermissionError(errno.EACCES, 'directory is not writable', str(current.parent))
+            except OSError as error:
+                if not relative.startswith('fcitx5/themes/') or error.errno not in (
+                        errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                warning = 'Unable to install optional WeTypeX themes: ' + str(error)
+                if warning not in warnings:
+                    warnings.append(warning)
+                continue
+            assets.append((relative, current))
         transaction = dict(id=uuid.uuid4().hex, old=old, new=desired,
                            snapshot=snapshot_name, data_exchanges=[])
         atomic_json(self.journal, transaction)
@@ -1003,23 +1150,22 @@ class RuntimeManager:
                                                          candidate_inode=candidate.stat().st_ino))
                 atomic_json(self.journal, transaction)
                 exchange(path, candidate)
-        for relative in ASSETS:
-            current = self.data / relative
+        for relative, current in assets:
             source = self.target / 'assets' / relative
             # Both generations contain assets before these links switch.
-            if not (target / 'assets' / relative).exists():
-                continue
-            current.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if current.is_symlink() and current.resolve() == source.resolve():
                 continue
             backup = self.store / ('asset-' + uuid.uuid4().hex)
             point(current, source, backup)
         preserved = self.store / ('original-' + uuid.uuid4().hex)
         point(self.target, target, preserved)
+        font = self.target / 'assets' / FONT_ASSET
+        if font.is_file():
+            warnings.extend(self.register_font(font))
         atomic_json(self.history, dict(transaction=transaction['id'], current=desired, previous=old,
-                    snapshot=snapshot_name, changed_at=int(time.time())))
+                    snapshot=snapshot_name, changed_at=int(time.time()), warnings=warnings))
         self.journal.unlink()
         if self.pending.exists():
             self.pending.unlink()
         sync_directory(self.root)
-        return dict(changed=True, **self.status())
+        return dict(changed=True, warnings=warnings, **self.status())

@@ -152,8 +152,7 @@ index d563c57b..5d2817f4 100644
 +support="${WETYPE_SUPPORT_DIR:-@NIX_OUT@/lib/fcitx5-wetypex}"
  runtime_data="${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5-wetypex"
  if [ -f "$runtime_data/runtime-pending.json" ] || [ -f "$runtime_data/runtime-transaction.json" ]; then
--  python3 "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/setup_runtime.py" --activate-pending >/dev/null || true
-+  @NIX_PYTHON@ "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/setup_runtime.py" --activate-pending >/dev/null || true
+   "@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup" --activate-pending >/dev/null || true
  fi
  . "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/runtime-lease.sh"
  test -f "$runtime/manifest.txt" || { echo 'Run fcitx5-wetypex-setup first.' >&2; exit 78; }
@@ -232,26 +231,24 @@ index e7f0117b..2b78dd6c 100644
 -exec "${WETYPE_PYTHON:-python3}" "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/setup_runtime.py" "$@"
 +exec "${WETYPE_PYTHON:-@NIX_PYTHON@}" "@NIX_OUT@/share/fcitx5-wetypex/setup_runtime.py" "$@"
 diff --git a/scripts/fcitx5-wetypex-sync.sh.in b/scripts/fcitx5-wetypex-sync.sh.in
-index 80876d44..e1d915f7 100644
 --- a/scripts/fcitx5-wetypex-sync.sh.in
 +++ b/scripts/fcitx5-wetypex-sync.sh.in
-@@ -1,4 +1,4 @@
+@@ -1,10 +1,14 @@
 -#!/usr/bin/env python3
 +#!@NIX_PYTHON@
  """Refresh the device group and request synchronization from the native core."""
  import json
  import os
-@@ -8,6 +8,10 @@ import subprocess
+ import pathlib
+ import subprocess
  import sys
- import time
- 
++
 +os.environ["PATH"] = "@NIX_RUNTIME_PATH@" + os.pathsep + os.environ.get("PATH", "")
 +os.environ.setdefault("TZDIR", "@NIX_TZDIR@")
 +os.environ.setdefault("SSL_CERT_FILE", "@NIX_CA_BUNDLE@")
-+
+ 
  def main():
      if sys.argv[1:] not in ([], ["--refresh-state"]):
-         raise ValueError("用法: fcitx5-wetypex-sync [--refresh-state]")
 diff --git a/scripts/fcitx5-wetypex-syncd.sh.in b/scripts/fcitx5-wetypex-syncd.sh.in
 index 296022bd..f9ada372 100644
 --- a/scripts/fcitx5-wetypex-syncd.sh.in
@@ -262,9 +259,9 @@ index 296022bd..f9ada372 100644
  """Synchronize the Fcitx clipboard through the original WeType service."""
  import fcntl
  import base64
-@@ -14,6 +14,10 @@ import sys
- import time
- import tempfile
+@@ -20,6 +20,10 @@ import urllib.error
+ import urllib.parse
+ import urllib.request
  
 +os.environ["PATH"] = "@NIX_RUNTIME_PATH@" + os.pathsep + os.environ.get("PATH", "")
 +os.environ.setdefault("TZDIR", "@NIX_TZDIR@")
@@ -274,10 +271,9 @@ index 296022bd..f9ada372 100644
  state_dir = pathlib.Path(os.environ.get("WETYPE_STATE_DIR", data_home / "fcitx5-wetypex/state"))
  account_tool = os.environ.get("WETYPE_ACCOUNT_TOOL", "@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-account")
 diff --git a/scripts/fcitx5-wetypex-voice.sh.in b/scripts/fcitx5-wetypex-voice.sh.in
-index cae8dd9f..a1b41b1e 100644
 --- a/scripts/fcitx5-wetypex-voice.sh.in
 +++ b/scripts/fcitx5-wetypex-voice.sh.in
-@@ -1,5 +1,8 @@
+@@ -1,6 +1,9 @@
 -#!/bin/sh
 +#!@NIX_BASH@
 +export PATH="@NIX_RUNTIME_PATH@${PATH:+:$PATH}"
@@ -287,20 +283,9 @@ index cae8dd9f..a1b41b1e 100644
 -export WETYPE_SUPPORT_DIR="${WETYPE_SUPPORT_DIR:-@WETYPE_SUPPORT_DIR@}"
 +export WETYPE_SUPPORT_DIR="${WETYPE_SUPPORT_DIR:-@NIX_OUT@/lib/fcitx5-wetypex}"
  export WETYPE_SANDBOX="${WETYPE_SANDBOX:-@WETYPE_SANDBOX@}"
+ export WETYPE_VOICE_REVISION="@WETYPE_VOICE_REVISION@"
 -exec python3 @CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/voice_stream.py "$@"
 +exec @NIX_PYTHON@ @NIX_OUT@/share/fcitx5-wetypex/voice_stream.py "$@"
-diff --git a/scripts/runtime_lease.sh.in b/scripts/runtime_lease.sh.in
-index d14cefa1..5754ddc6 100644
---- a/scripts/runtime_lease.sh.in
-+++ b/scripts/runtime_lease.sh.in
-@@ -9,6 +9,6 @@ while :; do
-     break
-   fi
-   exec 8>&-
--  python3 "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/setup_runtime.py" --activate-pending >/dev/null || exit 78
-+  @NIX_PYTHON@ "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/setup_runtime.py" --activate-pending >/dev/null || exit 78
-   test ! -f "$runtime_data/runtime-transaction.json" || exit 78
- done
 diff --git a/scripts/setup_runtime.py b/scripts/setup_runtime.py
 index 78db7df6..fcfee46c 100644
 --- a/scripts/setup_runtime.py
@@ -390,7 +375,6 @@ index 78db7df6..fcfee46c 100644
                   '--setenv', 'WETYPE_ENGINE_PROVIDER', os.environ.get('WETYPE_ENGINE_PROVIDER', 'auto'),
                   '/support/wetypex-engine-host','/input','validate']
 diff --git a/scripts/voice_stream.py b/scripts/voice_stream.py
-index e7ba1c00..23817b74 100644
 --- a/scripts/voice_stream.py
 +++ b/scripts/voice_stream.py
 @@ -1,4 +1,4 @@
@@ -399,7 +383,7 @@ index e7ba1c00..23817b74 100644
  """PipeWire/PulseAudio capture and session control for the original native voice engine."""
  import argparse
  import array
-@@ -22,12 +22,16 @@ import tempfile
+@@ -22,12 +22,16 @@
  import time
  import uuid
  
@@ -417,7 +401,7 @@ index e7ba1c00..23817b74 100644
  CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'fcitx5/wetypex.json'
  ADDRESS = '\0wetypex-voice-{}-{}'.format(os.getuid(), hashlib.sha256(str(STATE.resolve()).encode()).hexdigest()[:20])
  LIMIT = 131072
-@@ -288,16 +292,16 @@ class Backend:
+@@ -313,16 +317,16 @@
          if not wrapper:
              raise RuntimeError('请先安装 Bubblewrap')
          command = [wrapper, '--unshare-pid',
@@ -496,15 +480,6 @@ index 182432bc..84998ad5 100644
  static uintptr_t stack_guard = 0xa35197bd82e436c1ULL;
  static bool service_mode = false;
  static std::string workspace_root = "/work";
-@@ -1867,7 +1867,7 @@ extern "C" void *shim_dlsym(void *h, const char *n) {
-   if (h == (void *)-1 || h == (void *)-2 || h == (void *)-3 || h == (void *)-5)
-     h = RTLD_DEFAULT;
-   if (!strcmp(n, "__cxa_throw")) {
--    static void *abi = dlopen("libc++abi.so.1", RTLD_NOW);
-+    static void *abi = dlopen("@NIX_LIBCXXABI@", RTLD_NOW);
-     return dlsym(abi, n);
-   }
-   return dlsym(h, n);
 @@ -3643,7 +3643,7 @@ int main(int argc, char **argv) {
    }
  #endif
@@ -529,11 +504,10 @@ index 3a797c5e..0e69beef 100644
    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
 diff --git a/src/settings/main.cpp b/src/settings/main.cpp
-index 7d8aa115..808c46cc 100644
 --- a/src/settings/main.cpp
 +++ b/src/settings/main.cpp
-@@ -976,7 +976,10 @@ int main(int argc, char **argv) {
-   auto *microphone = new QComboBox;
+@@ -1311,7 +1311,10 @@
+   microphone->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
    microphone->addItem("自动检测");
    QProcess pipewire;
 -  pipewire.start(QStringLiteral("pw-dump"), QStringList{});
@@ -544,8 +518,8 @@ index 7d8aa115..808c46cc 100644
    if (pipewire.waitForFinished(2000)) {
      const auto nodes =
          QJsonDocument::fromJson(pipewire.readAllStandardOutput()).array();
-@@ -1605,7 +1608,7 @@ int main(int argc, char **argv) {
-         QUrl("https://github.com/panxuc/fcitx5-wetypex/issues"));
+@@ -2090,8 +2093,8 @@
+         QUrl("https://github.com/panxuc/fcitx5-wetypex/releases/tag/v" + latest));
    });
    about.body->addWidget(rowsCard(
 -      {row("有新版本时自动更新", {},
@@ -553,6 +527,7 @@ index 7d8aa115..808c46cc 100644
             toggle(wetype::settingBool(settings.value("auto_update"), true),
                    true, "auto_update"),
             48),
+        row("适配层更新", {}, checkUpdates, 48),
 diff --git a/tools/prepare_macos_runtime.py b/tools/prepare_macos_runtime.py
 index 9a2d3a16..1ece7a7d 100644
 --- a/tools/prepare_macos_runtime.py

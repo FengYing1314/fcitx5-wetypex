@@ -3,7 +3,7 @@ FROM ubuntu:20.04
 # Focal's 0.0~git packages predate the stable Fcitx5 ABI. Build a pinned SDK;
 # the resulting WeTypeX package still requires a stable Fcitx5 installation.
 RUN apt-get -o Acquire::Retries=3 update -qq && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y -qq \
-    build-essential cmake clang git pkg-config ca-certificates gettext \
+    build-essential cmake clang rustc git pkg-config ca-certificates gettext \
     extra-cmake-modules libboost-dev libboost-iostreams-dev libboost-filesystem-dev \
     libboost-regex-dev libjson-c-dev libssl-dev libc++-dev libc++abi-dev \
     qtbase5-dev qtbase5-private-dev libqt5svg5-dev qtwebengine5-dev \
@@ -31,7 +31,7 @@ RUN if [ "$(dpkg --print-architecture)" = arm64 ]; then \
       ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++ && \
       pip3 install --no-cache-dir cmake==3.28.4 && \
       rm -rf /var/lib/apt/lists/*; \
-    fi && rm -f /tmp/llvm.asc
+    fi && rm -f /tmp/llvm.asc /etc/apt/sources.list.d/llvm.list
 
 RUN git clone https://github.com/fcitx/xcb-imdkit.git /tmp/xcb-imdkit && \
     git -C /tmp/xcb-imdkit checkout 30e2f16f9a8b0e338e25ce5e3643809a07ad41f0 && \

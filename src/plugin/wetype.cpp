@@ -1,16 +1,25 @@
 #include "../common/appearance.hpp"
 #include "../common/json.hpp"
+#include "../common/punctuation_override.hpp"
 #include "config.hpp"
 #include "english_dictionary.hpp"
 #include "wechat_emoji.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cctype>
 #include <clipboard_public.h>
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+#include <dbus_public.h>
+#include <fcitx-utils/dbus/objectvtable.h>
+#include <fcitx-utils/dbus/servicewatcher.h>
+#endif
 #include <csignal>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
@@ -48,6 +57,7 @@
 #include <spell_public.h>
 #include <string>
 #include <string_view>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -240,13 +250,103 @@ struct DeferredKey {
   bool applicationForwarded = false;
 };
 enum class VMenu { None, Main, Clipboard, Hotwords, SymbolGroups, Symbols };
+constexpr std::pair<const char *, const char *> kVTools[] = {
+    {"计算", "calculator"}, {"剪贴板", "clipboard"},
+    {"常用语", "hotwords"}, {"符号", "symbols"},
+};
+// Private layout extension negotiated through the panel's session bus name.
+constexpr uint32_t kCandidateGridLayout = 0x40000000;
+constexpr uint32_t kCandidateActionsLayout = 0x20000000;
+constexpr uint32_t kCandidateGridFrameMask = 0x01ffffff;
+static size_t candidateArraySize(json_object *array) {
+  return array && json_object_is_type(array, json_type_array)
+             ? json_object_array_length(array) : 0;
+}
+template <typename Panel>
+static auto hasInputPanelCallback(const Panel &panel, int)
+    -> decltype(bool(panel.customInputPanelCallback())) {
+  return bool(panel.customInputPanelCallback());
+}
+template <typename Panel> static bool hasInputPanelCallback(const Panel &, long) {
+  return false;
+}
+template <typename Panel>
+static auto hasVirtualKeyboardCallback(const Panel &panel, int)
+    -> decltype(bool(panel.customVirtualKeyboardCallback())) {
+  return bool(panel.customVirtualKeyboardCallback());
+}
+template <typename Panel> static bool hasVirtualKeyboardCallback(const Panel &, long) {
+  return false;
+}
+static bool usesDesktopCandidatePanel(InputContext *ic) {
+  return !ic->capabilityFlags().test(CapabilityFlag::ClientSideInputPanel) &&
+         !hasInputPanelCallback(ic->inputPanel(), 0) &&
+         !hasVirtualKeyboardCallback(ic->inputPanel(), 0);
+}
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+constexpr char kCandidateGridService[] = "org.fcitx.WeTypeX.CandidateGrid";
+constexpr char kCandidateGridPanelPath[] = "/org/kde/impanel/candidate_grid";
+
+class CandidateGridSelection : public dbus::ObjectVTable<CandidateGridSelection> {
+  Instance *instance_;
+  std::string panelOwner_;
+
+  bool fromPanel() const {
+    const auto *message = currentMessage();
+    return message && !panelOwner_.empty() && message->sender() == panelOwner_ &&
+           instance_->userInterfaceManager().currentUI() == "kimpanel";
+  }
+
+  InputContext *contextForLayout(int32_t layout) const {
+    InputContext *match = nullptr;
+    instance_->inputContextManager().foreachFocused([&](InputContext *ic) {
+      const auto list = ic->inputPanel().candidateList();
+      if (list && int32_t(list->layoutHint()) == layout &&
+          usesDesktopCandidatePanel(ic)) {
+        match = ic;
+        return false;
+      }
+      return true;
+    });
+    return match;
+  }
+
+public:
+  explicit CandidateGridSelection(Instance *instance) : instance_(instance) {}
+
+  void setPanelOwner(const std::string &owner) { panelOwner_ = owner; }
+
+  void select(int32_t layout, int32_t slot) {
+    if (slot < 0 || !(uint32_t(layout) & kCandidateGridLayout) || !fromPanel())
+      return;
+    // The frame is carried by the displayed layout. Ignore a click on a
+    // frame invalidated by a new spelling, focus change or cloud refresh.
+    if (auto *ic = contextForLayout(layout)) {
+      const auto list = ic->inputPanel().candidateList();
+      if (slot < list->size())
+        list->candidate(slot).select(ic);
+    }
+  }
+
+  std::vector<std::string> candidateActions(int32_t layout);
+
+  FCITX_OBJECT_VTABLE_METHOD(select, "Select", "ii", "");
+  FCITX_OBJECT_VTABLE_METHOD(candidateActions, "GetCandidateActions", "i", "as");
+};
+#endif
+
 struct State : InputContextProperty {
   uint64_t id, epoch = 1, seq = 0, applied = 0, revision = 0, inputSeq = 0;
   uint64_t appliedUpdate = 0;
   uint64_t initialPanelDeadline = 0;
-  bool initialPanelShown = false;
+  uint64_t initialPanelInputSeq = 0;
   uint64_t cloudPollUntil = 0, lastCloudPoll = 0;
   int candidatePage = 0, candidateCursor = 0;
+  bool candidateGrid = false;
+  int candidateGridStart = 0;
+  int candidateTotal = 0;
+  uint64_t candidateFetch = 0;
+  int pendingCandidateRow = -1;
   wire::Json candidates, cloudFlags;
   std::string preedit;
   std::string englishWord;
@@ -257,15 +357,26 @@ struct State : InputContextProperty {
   std::vector<size_t> cursorStops;
   char pendingPairKey = 0;
   std::string pendingPairRight;
-  std::vector<std::pair<char, std::string>> outerPairs;
+  struct UnreportedQuoteCaret {
+    size_t textHash;
+    unsigned reported, expected;
+    char key;
+    bool matches(const SurroundingText &view) const {
+      return view.isValid() && view.cursor() == reported &&
+             view.anchor() == reported &&
+             std::hash<std::string>{}(view.text()) == textHash;
+    }
+  };
+  std::optional<UnreportedQuoteCaret> unreportedQuoteCaret;
   uint8_t symbolAutoState = 0;
-  std::string pendingNumericText, pendingNumericReplacement;
-  uint64_t pendingNumericUntil = 0;
+  bool validateNumericState = false;
+  std::string numericPreview;
   bool doubleQuoteLeft = true, singleQuoteLeft = true;
   bool english = false, fullWidth = false, traditional = false,
        vMode = false, vCalculator = false;
   std::optional<bool> englishPunctuation;
   bool languageInitialized = false;
+  bool capsLock = false, capsLockFromDisplay = false;
   uint32_t physicalModifiers = 0;
   std::set<KeySym> heldModifierKeys;
   uint8_t pressedShifts = 0;
@@ -277,13 +388,18 @@ struct State : InputContextProperty {
   size_t cursorViewHash = 0;
   unsigned cursorViewCursor = 0, cursorViewAnchor = 0;
   bool cursorHadView = false;
+  bool cursorResetPending = false;
+  bool cursorMoveReset = false;
+  bool cursorViewAcknowledged = false;
   std::vector<DeferredKey> cursorKeys;
   std::vector<Key> forwardedKeys;
-  bool pendingClientKey = false, pendingNumericReplay = false;
+  bool pendingClientKey = false;
   std::string clientExpected;
   size_t clientTextHash = 0;
   unsigned clientCursor = 0, clientAnchor = 0;
   bool clientHadText = false, clientCursorReplay = false;
+  bool clientRequireChange = false;
+  bool clientResetPending = false;
   bool selectionPending = false;
   std::vector<DeferredKey> deferredKeys;
   VMenu vMenu = VMenu::None;
@@ -305,6 +421,10 @@ struct State : InputContextProperty {
   State(uint64_t n, InputContext &context) : id(n), ic(context.watch()) {}
 };
 static void clearDisplayState(State *state) {
+  state->candidateGrid = false;
+  state->candidateTotal = 0;
+  state->candidateFetch = 0;
+  state->pendingCandidateRow = -1;
   state->candidates.reset();
   state->cloudFlags.reset();
   state->displayPreedit.clear();
@@ -312,6 +432,56 @@ static void clearDisplayState(State *state) {
   state->editableBegin = 0;
   state->cursorStops.clear();
 }
+
+static std::string candidatePreview(std::string_view text, int maxColumns) {
+  // Bound display work even when the phrase contains many zero-width marks.
+  constexpr size_t maxBytes = 256;
+  std::string preview;
+  preview.reserve(std::min(text.size(), maxBytes));
+  int columns = 0;
+  size_t cluster = 0;
+  bool afterJoiner = false, firstRegionalIndicator = false;
+  for (auto at = text.begin(); at != text.end();) {
+    uint32_t scalar;
+    const auto next = utf8::getNextChar(at, text.end(), &scalar);
+    if (!utf8::isValidChar(scalar))
+      break;
+    const bool space = scalar < 0x20 || (scalar >= 0x7f && scalar < 0xa0) ||
+                       scalar == 0x2028 || scalar == 0x2029;
+    const bool joiner = scalar == 0x200d;
+    const bool variation = (scalar >= 0xfe00 && scalar <= 0xfe0f) ||
+                           (scalar >= 0xe0100 && scalar <= 0xe01ef);
+    const int measured = joiner || variation
+                             ? 0
+                             : (scalar < 0x7f || space ? 1 : wcwidth(wchar_t(scalar)));
+    const int width = measured < 0 ? 2 : measured;
+    const bool regionalIndicator = scalar >= 0x1f1e6 && scalar <= 0x1f1ff;
+    const bool continuation = width == 0 || afterJoiner ||
+        (scalar >= 0x1f3fb && scalar <= 0x1f3ff) ||
+        (regionalIndicator && firstRegionalIndicator);
+    if (!continuation)
+      cluster = preview.size();
+    if (columns + width > maxColumns ||
+        preview.size() + size_t(next - at) > maxBytes) {
+      preview.resize(cluster);
+      break;
+    }
+    if (space)
+      preview += ' ';
+    else
+      preview.append(at, next);
+    columns += width;
+    if (next == text.end())
+      return preview;
+    afterJoiner = joiner;
+    firstRegionalIndicator = regionalIndicator && !firstRegionalIndicator;
+    at = next;
+  }
+  if (!text.empty())
+    preview += "…";
+  return preview;
+}
+
 class Word : public CandidateWord {
   WeType *engine_;
   unsigned index_;
@@ -337,14 +507,84 @@ class VMenuWord : public CandidateWord {
   WeType *engine_;
   size_t index_;
   uint64_t generation_, epoch_, session_;
+  const char *action_;
 
 public:
   VMenuWord(WeType *engine, std::string text, size_t index, uint64_t generation,
-            uint64_t epoch, uint64_t session)
+            uint64_t epoch, uint64_t session, const char *action)
       : CandidateWord(Text(text)), engine_(engine), index_(index),
-        generation_(generation), epoch_(epoch), session_(session) {}
+        generation_(generation), epoch_(epoch), session_(session), action_(action) {}
   void select(InputContext *ic) const override;
+  const char *action() const { return action_; }
 };
+class VToolWord : public CandidateWord {
+  WeType *engine_;
+  const char *action_;
+  uint64_t revision_, epoch_, session_;
+
+public:
+  VToolWord(WeType *engine, std::string text, const char *action,
+            uint64_t revision, uint64_t epoch, uint64_t session)
+      : CandidateWord(Text(text)), engine_(engine), action_(action),
+        revision_(revision), epoch_(epoch), session_(session) {}
+  void select(InputContext *ic) const override;
+  const char *action() const { return action_; }
+};
+
+class VToolCandidateList : public CommonCandidateList {
+  uint32_t frame_;
+
+  const char *actionAt(int slot) const {
+    const auto &word = candidate(slot);
+    if (const auto *tool = dynamic_cast<const VToolWord *>(&word))
+      return tool->action();
+    if (const auto *menu = dynamic_cast<const VMenuWord *>(&word))
+      return menu->action();
+    return nullptr;
+  }
+
+public:
+  explicit VToolCandidateList(uint32_t frame) : frame_(frame) {}
+
+  CandidateLayoutHint layoutHint() const override {
+    const auto base = uint32_t(CommonCandidateList::layoutHint());
+    for (int slot = 0; slot < size(); ++slot) {
+      if (!actionAt(slot))
+        continue;
+      // The grid already carries its frame. A flat list also identifies its
+      // page because Fcitx can change pages in place, including by mouse.
+      const auto frame = base & kCandidateGridLayout
+          ? 0u : ((frame_ & (kCandidateGridFrameMask >> 5)) << 9) |
+                       (uint32_t(currentPage()) << 4);
+      return static_cast<CandidateLayoutHint>(base | kCandidateActionsLayout | frame);
+    }
+    return static_cast<CandidateLayoutHint>(base);
+  }
+
+  std::vector<std::string> actions() const {
+    std::vector<std::string> result;
+    result.reserve(size());
+    for (int slot = 0; slot < size(); ++slot) {
+      const auto *action = actionAt(slot);
+      result.emplace_back(action ? action : "");
+    }
+    return result;
+  }
+};
+
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+std::vector<std::string> CandidateGridSelection::candidateActions(int32_t layout) {
+  if (!(uint32_t(layout) & kCandidateActionsLayout) || !fromPanel())
+    return {};
+  if (auto *ic = contextForLayout(layout)) {
+    const auto list = ic->inputPanel().candidateList();
+    if (const auto *tools = dynamic_cast<const VToolCandidateList *>(list.get()))
+      return tools->actions();
+  }
+  return {};
+}
+#endif
+
 class WeType : public InputMethodEngineV2 {
   friend class VMenuWord;
   Instance *instance_;
@@ -355,6 +595,9 @@ class WeType : public InputMethodEngineV2 {
   SimpleAction settingsAction_;
   Connection settingsConnection_;
   Connection commitFilterConnection_;
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+  Connection xkbStateConnection_;
+#endif
   bool spacingBypass_ = false;
   template <typename T> struct ScopedRestore {
     T &value;
@@ -369,13 +612,19 @@ class WeType : public InputMethodEngineV2 {
     std::string text;
   };
   TextBatch *textBatch_ = nullptr;
+  struct ReplayView {
+    InputContext *context = nullptr;
+    std::string text;
+    unsigned cursor = 0;
+  };
+  ReplayView *replayView_ = nullptr;
   std::map<uint64_t, TrackableObjectReference<InputContext>> contexts_;
   pid_t child_ = -1;
   int read_ = -1, write_ = -1;
   std::unique_ptr<EventSourceIO> reader_, writer_;
-  std::unique_ptr<EventSourceTime> timer_, numericTimer_, cursorTimer_;
+  std::unique_ptr<EventSourceTime> timer_, cursorTimer_;
   std::unique_ptr<HandlerTableEntry<EventHandler>> languageModifierWatcher_;
-  std::unique_ptr<HandlerTableEntry<EventHandler>> numericWatcher_;
+  std::unique_ptr<HandlerTableEntry<EventHandler>> surroundingWatcher_;
   bool ready_ = false, failed_ = false, backendUpdates_ = false;
   uint64_t activity_ = 0;
   uint64_t restartAt_ = 0, restartBackoff_ = 250000;
@@ -390,6 +639,16 @@ class WeType : public InputMethodEngineV2 {
   uint64_t vModeFocusDeadline_ = 0;
   bool vModeFallbackPending_ = false;
   std::string inbound_, outbound_;
+  int candidateGridRows_ = 1;
+  bool candidateActionsSupported_ = false;
+  uint32_t candidateGridFrame_ = uint32_t(now(CLOCK_MONOTONIC)) & kCandidateGridFrameMask;
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+  std::unique_ptr<CandidateGridSelection> candidateGridSelection_;
+  std::unique_ptr<dbus::ServiceWatcher> candidatePanelWatcher_;
+  std::unique_ptr<dbus::ServiceWatcherEntry> candidatePanelWatch_;
+  std::unique_ptr<dbus::Slot> candidateRowsSignal_, candidateRowsRequest_,
+      candidateActionsRequest_;
+#endif
   bool voiceRecording_ = false, voiceHold_ = false, voicePending_ = false;
   uint64_t voiceSession_ = 0, voiceEpoch_ = 0;
   uint64_t voiceStatusUntil_ = 0;
@@ -423,8 +682,12 @@ class WeType : public InputMethodEngineV2 {
     return std::string_view(ic->frontend()) == "wayland_v2";
   }
   static bool virtualKeyboardCursor(InputContext *ic) {
-    // GNOME's IBus bridge also forwards keys through a Wayland keyboard.
-    return waylandV2(ic) || std::string_view(ic->frontend()) == "ibus";
+    // KWin uses the v1 frontend ("wayland"). Both native protocols and
+    // GNOME's IBus bridge need ordering against the physical modifiers and
+    // the client's asynchronous cursor updates.
+    const std::string_view frontend = ic->frontend();
+    return frontend == "wayland" || frontend == "wayland_v2" ||
+           frontend == "ibus";
   }
   static bool legacyClientKeys(InputContext *ic) {
     return std::string_view(ic->frontend()) == "dbus" &&
@@ -481,16 +744,22 @@ class WeType : public InputMethodEngineV2 {
     ic->forwardKey(key, release, time);
   }
   static void clearCursorMove(State *s) {
+    s->unreportedQuoteCaret.reset();
     s->pendingCursorSteps = 0;
-    s->pendingClientKey = s->pendingNumericReplay = false;
+    s->pendingClientKey = false;
     s->clientExpected.clear();
     s->clientCursorReplay = false;
+    s->clientRequireChange = false;
+    s->clientResetPending = false;
     s->cursorDeadline = 0;
     s->cursorReplayAt = 0;
     s->cursorTarget = -1;
     s->cursorExpected.clear();
     s->cursorPrefix.clear();
     s->cursorHadView = false;
+    s->cursorResetPending = false;
+    s->cursorMoveReset = false;
+    s->cursorViewAcknowledged = false;
     s->cursorKeys.clear();
   }
   void scheduleCursorMove() {
@@ -503,13 +772,14 @@ class WeType : public InputMethodEngineV2 {
   // Prefer its text acknowledgement; clients without one get a client turn.
   void waitForClient(InputContext *ic, State *s,
                      const std::string &expected = {},
-                     bool cursorReplay = false) {
+                     bool cursorReplay = false, bool requireChange = false) {
     flushTextBatch(ic);
     const auto &text = ic->surroundingText();
     s->pendingClientKey = true;
-    s->pendingNumericReplay = false;
     s->clientExpected = expected;
     s->clientCursorReplay = cursorReplay;
+    s->clientRequireChange = requireChange;
+    s->clientResetPending = false;
     s->clientHadText =
         ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
         text.isValid();
@@ -534,9 +804,9 @@ class WeType : public InputMethodEngineV2 {
     const auto viewHash = std::hash<std::string>{}(view.text());
     flushTextBatch(ic);
     clearSpacing(s);
-    // Wayland virtual keyboards inherit physical modifiers even
-    // when forwardKey requests none. Wait for their real release rather
-    // than sending Shift+Left and selecting the closing bracket.
+    // Order native cursor events after the client applies the insertion.
+    // Virtual-keyboard protocols also need the physical modifiers released;
+    // Wayland v1 keysym events carry their own modifier mask.
     if (virtualKeyboardCursor(ic) || legacyClientKeys(ic)) {
       s->pendingClientKey = false;
       s->clientExpected.clear();
@@ -550,6 +820,8 @@ class WeType : public InputMethodEngineV2 {
       s->cursorDeadline = 0;
       s->cursorReplayAt = 0;
       s->cursorTarget = -1;
+      s->cursorResetPending = s->cursorMoveReset = false;
+      s->cursorViewAcknowledged = steps > 0 && prefix.empty();
       scheduleCursorMove();
       return;
     }
@@ -568,8 +840,24 @@ class WeType : public InputMethodEngineV2 {
         ic->forwardKey(key, true);
     }
   }
+  void recordReplayCommit(InputContext *ic, const std::string &text) {
+    if (!replayView_ || replayView_->context != ic)
+      return;
+    auto &view = *replayView_;
+    const auto length = text.empty() ? 0 : utf8::lengthValidated(text);
+    if (length == utf8::INVALID_LENGTH) {
+      view.context = nullptr;
+      return;
+    }
+    const auto byte = view.cursor
+                          ? utf8::ncharByteLength(view.text.begin(), view.cursor)
+                          : 0;
+    view.text.insert(size_t(byte), text);
+    view.cursor += length;
+  }
   void commitText(InputContext *ic, const std::string &text) {
     if (!textBatch_ || textBatch_->context.get() != ic) {
+      recordReplayCommit(ic, text);
       ic->commitString(text);
       return;
     }
@@ -580,6 +868,7 @@ class WeType : public InputMethodEngineV2 {
           applyAutoSpace(value, textBatch_->text.empty() ? beforeWindow(ic, s)
                                                          : textBatch_->text);
     textBatch_->text += value;
+    recordReplayCommit(ic, value);
   }
   void flushTextBatch(InputContext *ic) {
     if (!textBatch_ || textBatch_->context.get() != ic ||
@@ -636,6 +925,13 @@ class WeType : public InputMethodEngineV2 {
           if (!key.release) {
             if (key.key.sym() == FcitxKey_BackSpace) {
               const auto length = utf8::length(batch.text);
+              if (replayView_ && replayView_->context == target && replayView_->cursor) {
+                auto &view = *replayView_;
+                const auto last = utf8::ncharByteLength(view.text.begin(), view.cursor);
+                const auto first = utf8::ncharByteLength(view.text.begin(), view.cursor - 1);
+                view.text.erase(size_t(first), size_t(last - first));
+                --view.cursor;
+              }
               batch.text.resize(
                   utf8::ncharByteLength(batch.text.begin(), length - 1));
             } else {
@@ -652,7 +948,6 @@ class WeType : public InputMethodEngineV2 {
               state(target)->cursorKeys.push_back(key);
               continue;
             }
-            clearNumericCorrection(state(target));
             state(target)->symbolAutoState = !batch.text.empty() &&
                                                      batch.text.back() >= '0' &&
                                                      batch.text.back() <= '9'
@@ -697,7 +992,8 @@ class WeType : public InputMethodEngineV2 {
     if (!s->pendingCursorSteps && !s->pendingClientKey)
       return false;
     if (!s->active || !ic->hasFocus() ||
-        ic->capabilityFlags().test(CapabilityFlag::Password)) {
+        ic->capabilityFlags().test(CapabilityFlag::Password) ||
+        ic->capabilityFlags().test(CapabilityFlag::Sensitive)) {
       releaseForwardedKeys(ic, s);
       clearCursorMove(s);
       return false;
@@ -705,16 +1001,22 @@ class WeType : public InputMethodEngineV2 {
     const auto time = now(CLOCK_MONOTONIC);
     const auto &surrounding = ic->surroundingText();
     if (s->pendingClientKey) {
+      const bool viewChanged =
+          s->clientHadText && surrounding.isValid() &&
+          (surrounding.cursor() != s->clientCursor ||
+           surrounding.anchor() != s->clientAnchor ||
+           std::hash<std::string>{}(surrounding.text()) != s->clientTextHash);
       const bool acknowledged =
           !s->clientExpected.empty()
-              ? previousTextIs(ic, s->clientExpected)
-              : s->clientHadText && surrounding.isValid() &&
-                    (surrounding.cursor() != s->clientCursor ||
-                     surrounding.anchor() != s->clientAnchor ||
-                     std::hash<std::string>{}(surrounding.text()) !=
-                         s->clientTextHash);
+              ? previousTextIs(ic, s->clientExpected) &&
+                    (!s->clientRequireChange || viewChanged)
+              : viewChanged;
       if (!acknowledged && time < s->cursorReplayAt)
         return true;
+      if (!acknowledged && s->clientResetPending) {
+        clearCursorMove(s);
+        return false;
+      }
       auto keys = std::move(s->cursorKeys);
       const auto cursorReplay = s->clientCursorReplay;
       clearCursorMove(s);
@@ -722,17 +1024,63 @@ class WeType : public InputMethodEngineV2 {
       return s->pendingCursorSteps || s->pendingClientKey;
     }
     if (s->cursorReplayAt) {
-      const bool acknowledged = s->cursorTarget >= 0 && surrounding.isValid() &&
-          surrounding.cursor() == surrounding.anchor() &&
+      const auto context = symbolContext(ic);
+      const bool sameText = s->cursorHadView &&
+          context.valid && context.selected.empty() &&
+          std::hash<std::string>{}(surrounding.text()) == s->cursorViewHash;
+      const bool acknowledged = sameText && s->cursorTarget >= 0 &&
           int64_t(surrounding.cursor()) == s->cursorTarget;
       if (!acknowledged && time < s->cursorReplayAt)
         return true;
+      // Chromium's address bar can apply the forwarded Left key without
+      // publishing its new caret. One matching quote can use the position
+      // inside our confirmed insertion while the reported view is identical.
+      const bool unreportedQuoteCaret = !acknowledged && sameText &&
+          !s->cursorResetPending && std::string_view(ic->frontend()) == "wayland" &&
+          s->pendingCursorSteps == -1 && s->cursorTarget >= 0 &&
+          surrounding.cursor() == s->cursorViewCursor &&
+          (s->pendingPairKey == '\'' || s->pendingPairKey == '"') &&
+          !s->pendingPairRight.empty() &&
+          s->cursorExpected.size() >= s->pendingPairRight.size() &&
+          s->cursorExpected.compare(s->cursorExpected.size() - s->pendingPairRight.size(),
+                                    s->pendingPairRight.size(), s->pendingPairRight) == 0;
+      if (!acknowledged && s->cursorHadView && !s->cursorMoveReset &&
+          !unreportedQuoteCaret && time < s->cursorDeadline)
+        return true;
+      ReplayView moved;
+      if (acknowledged) {
+        moved = {ic, surrounding.text(), surrounding.cursor()};
+      } else if (s->cursorMoveReset && sameText && s->cursorTarget >= 0 &&
+          surrounding.cursor() == s->cursorViewCursor &&
+          uint64_t(s->cursorTarget) <= utf8::length(surrounding.text())) {
+        // Some GTK clients reset after our Left key, but only publish that
+        // new caret on the next physical key. Scope the confirmed text and
+        // our own ordered movement to this replay; never alter the client's
+        // surrounding-text cache or infer context for an opaque client.
+        moved = {ic, surrounding.text(), unsigned(s->cursorTarget)};
+      } else if (!acknowledged && s->cursorResetPending && s->cursorHadView) {
+        clearCursorMove(s);
+        return false;
+      }
       auto keys = std::move(s->cursorKeys);
+      const State::UnreportedQuoteCaret quoteCaret{
+          s->cursorViewHash, s->cursorViewCursor, unsigned(s->cursorTarget),
+          s->pendingPairKey};
       clearCursorMove(s);
+      if (unreportedQuoteCaret)
+        s->unreportedQuoteCaret = quoteCaret;
+      ScopedRestore<ReplayView *> restoreView(replayView_);
+      if (moved.context)
+        replayView_ = &moved;
       replayDeferredKeys(ic, std::move(keys), true);
       return s->pendingCursorSteps || s->pendingClientKey;
     }
-    if (modifiersHeld(instance_, ic, s))
+    // Only virtual keyboards inherit the physical modifier mask. Wayland
+    // v1 and Qt D-Bus cursor events carry an explicit empty mask, including
+    // the Qt fallback used before a blank document has surrounding text.
+    const std::string_view frontend = ic->frontend();
+    if ((frontend == "wayland_v2" || frontend == "ibus") &&
+        modifiersHeld(instance_, ic, s))
       return true;
     if (!s->cursorDeadline)
       s->cursorDeadline = time + 250000;
@@ -745,6 +1093,7 @@ class WeType : public InputMethodEngineV2 {
         std::hash<std::string>{}(surrounding.text()) != s->cursorViewHash;
     const bool prefixApplied =
         !s->cursorHadView ||
+        !ic->capabilityFlags().test(CapabilityFlag::SurroundingText) ||
         (surrounding.isValid() &&
          (s->cursorPrefix.empty() || previousTextIs(ic, s->cursorPrefix)) &&
          ((s->pendingCursorSteps >= 0 && s->cursorPrefix.empty()) ||
@@ -753,7 +1102,9 @@ class WeType : public InputMethodEngineV2 {
       return true;
     // Terminals can support native input without exposing surrounding text.
     // With no text to compare, preserve the ordered cursor-key fallback.
-    const bool hasText = surrounding.isValid() && !surrounding.text().empty();
+    const bool hasText =
+        ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+        surrounding.isValid() && !surrounding.text().empty();
     bool matches = prefixApplied &&
                    (!hasText || surrounding.cursor() == surrounding.anchor());
     if (matches && hasText) {
@@ -773,6 +1124,12 @@ class WeType : public InputMethodEngineV2 {
     const int steps = s->pendingCursorSteps;
     // A click, selection or context change must not receive a late movement.
     if (matches) {
+      s->cursorHadView = hasText;
+      s->cursorViewHash = std::hash<std::string>{}(surrounding.text());
+      s->cursorViewCursor = surrounding.cursor();
+      s->cursorMoveReset = false;
+      s->cursorViewAcknowledged = false;
+      s->cursorDeadline = time + 250000;
       emitCursor(ic, steps);
       // Cursor keys and IM commits use different Wayland protocols. Give
       // the client a turn to apply the key before replaying nested pairs or
@@ -782,9 +1139,37 @@ class WeType : public InputMethodEngineV2 {
       return true;
     }
     auto keys = std::move(s->cursorKeys);
+    const bool reset = s->cursorResetPending;
     clearCursorMove(s);
-    replayDeferredKeys(ic, std::move(keys), true);
+    if (!reset)
+      replayDeferredKeys(ic, std::move(keys), true);
     return s->pendingCursorSteps || s->pendingClientKey;
+  }
+  void acknowledgeCursorView(InputContext *ic, State *s) {
+    if (!s->pendingCursorSteps || replayView_)
+      return;
+    const auto context = symbolContext(ic);
+    if (!context.valid || !context.selected.empty())
+      return;
+    const auto &view = ic->surroundingText();
+    const auto hash = std::hash<std::string>{}(view.text());
+    if (s->cursorReplayAt) {
+      if (s->cursorTarget >= 0 && int64_t(view.cursor()) == s->cursorTarget &&
+          hash == s->cursorViewHash)
+        s->cursorViewAcknowledged = true;
+    } else if (!s->cursorExpected.empty()) {
+      const bool changed = view.cursor() != s->cursorViewCursor ||
+                           view.anchor() != s->cursorViewAnchor ||
+                           hash != s->cursorViewHash;
+      const bool matches = s->pendingCursorSteps < 0
+                               ? previousTextIs(ic, s->cursorExpected)
+                               : nextSurroundingTextIs(ic, s->cursorExpected) &&
+                                     (s->cursorPrefix.empty() ||
+                                      previousTextIs(ic, s->cursorPrefix));
+      if (matches &&
+          (changed || (s->pendingCursorSteps > 0 && s->cursorPrefix.empty())))
+        s->cursorViewAcknowledged = true;
+    }
   }
   void startSync() {
     if (runtimePhase_ != RuntimePhase::Idle)
@@ -820,6 +1205,7 @@ class WeType : public InputMethodEngineV2 {
   bool vertical_ = false, chinesePunctuation_ = true, slashPunctuation_ = true,
        symbolAutoChange_ = true, clipboardEnabled_ = false,
        networkEnabled_ = true;
+  std::array<std::string, 128> punctuationMappings_;
   wetype_config::WeTypeConfig config_;
   wire::Json engineSettings_;
   using IdentityStamp =
@@ -854,6 +1240,9 @@ class WeType : public InputMethodEngineV2 {
     auto *input = comparable.input.mutableValue();
     input->chinesePunctuation.setValue(*before.input->chinesePunctuation);
     input->rememberPunctuation.setValue(*before.input->rememberPunctuation);
+    comparable.voice.mutableValue()->provider.setValue(*before.voice->provider);
+    comparable.voice.mutableValue()->localModel.setValue(*before.voice->localModel);
+    comparable.voice.mutableValue()->showPanel.setValue(*before.voice->showPanel);
     return comparable == before;
   }
   void refreshPresentation() {
@@ -901,51 +1290,83 @@ class WeType : public InputMethodEngineV2 {
   }
   bool nextSurroundingTextIs(InputContext *ic,
                              const std::string &expected) const {
-    const auto &surrounding = ic->surroundingText();
-    if (!surrounding.isValid() || surrounding.cursor() != surrounding.anchor())
-      return false;
-    const auto &text = surrounding.text();
-    auto byte = utf8::ncharByteLength(text.begin(), surrounding.cursor());
-    return byte >= 0 && size_t(byte) <= text.size() &&
-           text.compare(size_t(byte), expected.size(), expected) == 0;
+    const auto context = symbolContext(ic);
+    return context.valid && context.selected.empty() &&
+           context.after.compare(0, expected.size(), expected) == 0;
   }
-  // Confirm a committed suffix at the actual, unselected caret. Numeric
-  // replacement additionally requires its leading digit to be unchanged.
-  static bool previousTextIs(InputContext *ic, const std::string &expected,
-                             bool numeric = false) {
-    const auto &surrounding = ic->surroundingText();
-    if (!surrounding.isValid() || surrounding.cursor() != surrounding.anchor())
-      return false;
-    const auto &text = surrounding.text();
-    auto byte = utf8::ncharByteLength(text.begin(), surrounding.cursor());
-    return byte >= 0 && size_t(byte) <= text.size() &&
-           size_t(byte) >= expected.size() &&
-           (!numeric || (size_t(byte) > expected.size() &&
-                         text[size_t(byte) - expected.size() - 1] >= '0' &&
-                         text[size_t(byte) - expected.size() - 1] <= '9')) &&
-           text.compare(size_t(byte) - expected.size(), expected.size(),
-                        expected) == 0;
+  struct SymbolContext {
+    bool valid = false;
+    std::string_view before, selected, after;
+  };
+  SymbolContext symbolContext(InputContext *ic,
+                              std::optional<unsigned> caret = {}) const {
+    const auto &view = ic->surroundingText();
+    const bool replay = replayView_ && replayView_->context == ic;
+    if (!ic->capabilityFlags().test(CapabilityFlag::SurroundingText) ||
+        (!replay && !view.isValid()))
+      return {};
+    const auto cursor = replay ? replayView_->cursor : caret.value_or(view.cursor());
+    const auto anchor = replay || caret ? cursor : view.anchor();
+    const auto &value = replay ? replayView_->text : view.text();
+    const auto begin = std::min(cursor, anchor);
+    const auto end = std::max(cursor, anchor);
+    const auto length = value.empty() ? 0 : utf8::lengthValidated(value);
+    if (length == utf8::INVALID_LENGTH || end > length)
+      return {};
+    const auto first = begin ? utf8::ncharByteLength(value.begin(), begin) : 0;
+    const auto last = end ? utf8::ncharByteLength(value.begin(), end) : 0;
+    const std::string_view text(value);
+    return {true, text.substr(0, first), text.substr(first, last - first),
+            text.substr(last)};
   }
-  static const char *numericPunctuation(char ascii) {
-    return ascii == ':' ? "：" : ascii == ',' ? "，" : "。";
+  static bool symbolWhitespace(char32_t c) {
+    // Foundation CharacterSet.whitespacesAndNewlines, used by the original
+    // isCursorEndOrSelected before enabling automatic symbol pairing.
+    return (c >= 0x9 && c <= 0xd) || c == 0x20 || c == 0x85 || c == 0xa0 ||
+           c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 ||
+           c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
   }
-  static void clearNumericCorrection(State *s) {
-    s->pendingNumericText.clear();
-    s->pendingNumericReplacement.clear();
-    s->pendingNumericUntil = 0;
+  static bool symbolPairPosition(const SymbolContext &context) {
+    return !context.valid || !context.selected.empty() || context.after.empty() ||
+           symbolWhitespace(utf8::getChar(context.after.begin(), context.after.end()));
   }
-  static char numericReplacement(uint8_t state) {
-    return state == 1 ? ':' : state == 2 ? ',' : state == 4 ? '.' : 0;
-  }
-  static void appendNumericCorrection(State *s, const std::string &text) {
-    if (s->pendingNumericText.empty())
-      return;
-    if (s->pendingNumericText.size() + text.size() > 1024) {
-      clearNumericCorrection(s);
-      return;
+  static bool quoteOpens(const SymbolContext &context, const std::string &left,
+                         const std::string &right, bool fallback) {
+    if (!context.valid)
+      return fallback;
+    // Original CharMapHelper searches backwards on the current line. An
+    // existing opening quote selects the closing form, which is inserted
+    // literally even when an automatically inserted closer follows it.
+    const auto opening = utf8::getChar(left.begin(), left.end());
+    const auto closing = utf8::getChar(right.begin(), right.end());
+    for (size_t end = context.before.size(); end;) {
+      auto begin = end - 1;
+      while (begin && (static_cast<unsigned char>(context.before[begin]) & 0xc0) == 0x80)
+        --begin;
+      const auto c = utf8::getChar(context.before.begin() + begin,
+                                   context.before.begin() + end);
+      if ((c >= 0xa && c <= 0xd) || c == 0x85 || c == 0x2028 || c == 0x2029)
+        return true;
+      // outputRightOfPair in the original retains a pending single opening
+      // quote. A new line overrides it; selections use that pending state
+      // without searching the text being replaced.
+      if (!context.selected.empty() || !fallback)
+        return fallback;
+      else if (c == closing)
+        return true;
+      else if (c == opening)
+        return false;
+      end = begin;
     }
-    s->pendingNumericText += text;
-    s->pendingNumericReplacement += text;
+    return true;
+  }
+  // Confirm a committed suffix at the actual, unselected caret.
+  bool previousTextIs(InputContext *ic, const std::string &expected) const {
+    const auto context = symbolContext(ic);
+    return context.valid && context.selected.empty() &&
+           context.before.size() >= expected.size() &&
+           context.before.compare(context.before.size() - expected.size(),
+                                  expected.size(), expected) == 0;
   }
   static bool numericKeyTransport(InputContext *ic) {
     // KeyEventOrderFix also appears in GTK clients such as Chromium, whose
@@ -960,7 +1381,7 @@ class WeType : public InputMethodEngineV2 {
     // Preserve the original native key and its layout/modifier state for
     // ASCII. A manufactured colon without Shift becomes a semicolon in GTK.
     const bool orderedAscii =
-        legacyClientKeys(ic) && currentKeyEvent_ &&
+        (legacyClientKeys(ic) || numericKeyTransport(ic)) && currentKeyEvent_ &&
         currentKeyEvent_->inputContext() == ic && text.size() == 1 &&
         static_cast<unsigned char>(text.front()) >= 0x20 &&
         static_cast<unsigned char>(text.front()) <= 0x7e &&
@@ -1002,60 +1423,45 @@ class WeType : public InputMethodEngineV2 {
       }
     }
   }
-  void scheduleNumericCorrection() {
-    if (!numericTimer_)
+  void flushNumericPreview(InputContext *ic, State *s, bool commit = true) {
+    if (s->numericPreview.empty())
       return;
-    const auto wake = now(CLOCK_MONOTONIC) + 1;
-    if (!numericTimer_->isEnabled() || numericTimer_->time() > wake)
-      numericTimer_->setTime(wake);
-    numericTimer_->setEnabled(true);
+    auto text = std::move(s->numericPreview);
+    s->numericPreview.clear();
+    s->symbolAutoState = 0;
+    ic->inputPanel().setClientPreedit(Text());
+    ic->updatePreedit();
+    if (commit)
+      commitText(ic, text);
   }
-  void resolveNumericCorrection(InputContext *ic, State *s) {
-    if (s->pendingNumericText.empty()) {
-      if (s->pendingNumericReplay)
-        waitForClient(ic, s);
-      return;
-    }
-    if (!s->active || !ic->hasFocus() || !symbolAutoChange_ || s->english ||
-        englishPunctuation(s) || s->fullWidth ||
-        voicePending_ || s->vMode || s->vMenu != VMenu::None ||
-        !s->preedit.empty() ||
-        ic->capabilityFlags().test(CapabilityFlag::Password) ||
-        ic->capabilityFlags().test(CapabilityFlag::Sensitive) ||
-        now(CLOCK_MONOTONIC) > s->pendingNumericUntil) {
-      clearNumericCorrection(s);
-      if (s->pendingNumericReplay)
-        waitForClient(ic, s);
-      return;
-    }
-    const auto &expected = s->pendingNumericText;
-    if (!previousTextIs(ic, expected, true))
-      return;
-    const auto replacement = s->pendingNumericReplacement;
-    const int length = int(utf8::length(expected));
-    clearNumericCorrection(s);
-    if (numericKeyTransport(ic)) {
-      for (int i = 0; i < length; ++i) {
-        ic->forwardKey(Key(FcitxKey_BackSpace));
-        ic->forwardKey(Key(FcitxKey_BackSpace), true);
+  void finishNumericPreviews() {
+    for (const auto &[id, ref] : contexts_)
+      if (auto *ic = ref.get()) {
+        auto *s = ic->propertyFor(&factory_);
+        flushNumericPreview(ic, s, s->active && ic->hasFocus() &&
+            !ic->capabilityFlags().test(CapabilityFlag::Password) &&
+            !ic->capabilityFlags().test(CapabilityFlag::Sensitive));
       }
-    } else {
-      ic->deleteSurroundingText(-length, length);
-    }
-    deliverNumericText(ic, state(ic), replacement);
-    if (s->pendingNumericReplay)
-      waitForClient(ic, s, replacement);
+  }
+  bool hasPunctuationMapping(State *s, char ascii, bool asciiMode) const {
+    const auto index = static_cast<unsigned char>(ascii);
+    return !asciiMode && !s->fullWidth && !englishPunctuation(s) &&
+           wetype::isPunctuationOverrideKey(index) &&
+           !punctuationMappings_[index].empty();
   }
   std::string mappedSymbol(State *s, char ascii, bool asciiMode) const {
     const auto *entry = punctuationEntry(ascii);
     if (!entry)
       return std::string(1, ascii);
-    const bool useEnglish =
-        asciiMode || englishPunctuation(s);
-    if (ascii == '/' && slashPunctuation_ && !useEnglish && !s->fullWidth)
-      return "、";
+    // Original CharMapHelper chooses full-width symbols by input language.
+    // The punctuation preference applies only in the default character form.
     if (s->fullWidth)
-      return useEnglish ? entry->englishFull : entry->full;
+      return asciiMode ? entry->englishFull : entry->full;
+    if (hasPunctuationMapping(s, ascii, asciiMode))
+      return punctuationMappings_[static_cast<unsigned char>(ascii)];
+    const bool useEnglish = asciiMode || englishPunctuation(s);
+    if (ascii == '/' && slashPunctuation_ && !useEnglish)
+      return "、";
     if (useEnglish)
       return entry->englishHalf;
     return entry->normal;
@@ -1160,6 +1566,15 @@ class WeType : public InputMethodEngineV2 {
     return output;
   }
   void trackPassedKey(InputContext *ic, State *s, const KeyEvent &event) {
+    // Remember only physical presses that Wayland v2 will pass to the
+    // client. Buffered presses are committed as text and own no held key.
+    if (waylandV2(ic) && !replayingKeys_ && !event.isRelease() &&
+        !event.key().isModifier() && !event.filtered() && !event.accepted() &&
+        std::none_of(s->forwardedKeys.begin(), s->forwardedKeys.end(),
+                     [&](const Key &key) {
+                       return samePhysicalKey(key, event.rawKey());
+                     }))
+      s->forwardedKeys.push_back(event.rawKey());
     const auto modifiers = event.key().states().toInteger() &
                            uint32_t(KeyState::SimpleMask) &
                            ~uint32_t(KeyState::Shift);
@@ -1167,7 +1582,6 @@ class WeType : public InputMethodEngineV2 {
     if (!event.isRelease() && !event.key().isModifier() && !event.filtered() &&
         !event.accepted() && (modifiers || scalar < 0x20 || scalar == 0x7f)) {
       s->symbolAutoState = 0;
-      clearNumericCorrection(s);
     }
     if (!event.isRelease() && !event.key().isModifier() && !event.filtered() &&
         !event.accepted() && !replayingForwarded_ && legacyClientKeys(ic) &&
@@ -1198,6 +1612,16 @@ class WeType : public InputMethodEngineV2 {
                                    size_t cursor) {
     if (textBatch_ && textBatch_->context.get() == ic &&
         !textBatch_->text.empty()) {
+      if (replayView_ && replayView_->context == ic) {
+        auto &view = *replayView_;
+        const auto byte = utf8::ncharByteLength(view.text.begin(), view.cursor);
+        const auto &prefix = textBatch_->text;
+        if (size_t(byte) >= prefix.size() &&
+            view.text.compare(size_t(byte) - prefix.size(), prefix.size(), prefix) == 0) {
+          view.text.erase(size_t(byte) - prefix.size(), prefix.size());
+          view.cursor -= utf8::length(prefix);
+        }
+      }
       auto combined = std::move(textBatch_->text);
       textBatch_->text.clear();
       const auto position = utf8::length(combined) + cursor;
@@ -1211,6 +1635,9 @@ class WeType : public InputMethodEngineV2 {
     cursor = std::min(cursor, length);
     if constexpr (HasCursorCommit<Context, Flag>::value) {
       if (ic->capabilityFlags().test(Flag::CommitStringWithCursor)) {
+        recordReplayCommit(ic, text);
+        if (replayView_ && replayView_->context == ic)
+          replayView_->cursor -= length - cursor;
         ic->commitStringWithCursor(text, cursor);
         // The caret now sits inside the pair, so the character before it, not
         // the pair's last character, is what the next commit follows.
@@ -1222,50 +1649,50 @@ class WeType : public InputMethodEngineV2 {
     // XIM and some Wayland text-input clients cannot express a cursor inside
     // committed text. Commit the complete pair first, then reproduce the
     // original desktop behavior with ordinary cursor movement.
+    recordReplayCommit(ic, text);
     ic->commitString(text);
     forwardCursor(ic, state(ic), -int(length - cursor), text);
     rememberSpacing(ic, state(ic), lastScalarBefore(text, cursor));
   }
-  void rememberPair(InputContext *ic, State *s, char opening,
-                    const std::string &right) {
-    if (s->pendingPairKey && (nextSurroundingTextIs(ic, s->pendingPairRight) ||
-                              (replayingCursor_ && legacyClientKeys(ic))))
-      s->outerPairs.emplace_back(s->pendingPairKey, s->pendingPairRight);
-    else
-      s->outerPairs.clear();
+  static void rememberPair(State *s, char opening,
+                           const std::string &right) {
     s->pendingPairKey = closingKey(opening);
     s->pendingPairRight = right;
   }
   static void finishPair(State *s) {
-    if (s->outerPairs.empty()) {
-      s->pendingPairKey = 0;
-      s->pendingPairRight.clear();
-    } else {
-      s->pendingPairKey = s->outerPairs.back().first;
-      s->pendingPairRight = std::move(s->outerPairs.back().second);
-      s->outerPairs.pop_back();
-    }
+    s->pendingPairKey = 0;
+    s->pendingPairRight.clear();
   }
-  bool commitSymbol(InputContext *ic, State *s, char ascii, bool asciiMode) {
+  bool commitSymbol(InputContext *ic, State *s, char ascii, bool asciiMode,
+                    const std::optional<State::UnreportedQuoteCaret> &quoteCaret = {}) {
     const auto *entry = punctuationEntry(ascii);
     if (!entry)
       return false;
-    if (s->pendingPairKey == ascii && !s->pendingPairRight.empty() &&
-        (nextSurroundingTextIs(ic, s->pendingPairRight) ||
-         (replayingCursor_ && legacyClientKeys(ic)))) {
+    const bool customized = hasPunctuationMapping(s, ascii, asciiMode);
+    const bool sameView = quoteCaret && quoteCaret->key == ascii &&
+                          quoteCaret->matches(ic->surroundingText());
+    const auto context = symbolContext(
+        ic, sameView ? std::optional(quoteCaret->expected) : std::nullopt);
+    if (!customized && !asciiMode && !entry->pairType &&
+        s->pendingPairKey == ascii &&
+        !s->pendingPairRight.empty() &&
+        mappedSymbol(s, ascii, false) == s->pendingPairRight &&
+        nextSurroundingTextIs(ic, s->pendingPairRight)) {
       forwardCursor(ic, s, 1, s->pendingPairRight);
       finishPair(s);
-      clearNumericCorrection(s);
       s->symbolAutoState = 0;
       return true;
     }
-    const bool autoChangeActive = symbolAutoChange_ && !asciiMode &&
+    // Chinese CharMapHelper remembers one most recently generated right
+    // symbol and clears it when processing another mapped Chinese symbol.
+    if (!asciiMode)
+      finishPair(s);
+    const bool autoChangeActive = !customized && symbolAutoChange_ && !asciiMode &&
                                   !englishPunctuation(s) &&
                                   !s->fullWidth;
-    const bool numeric = autoChangeActive &&
-                         (s->symbolAutoState || !s->pendingNumericText.empty());
+    const bool numeric = autoChangeActive && s->symbolAutoState;
     auto emit = [&](const std::string &value) {
-      if (numeric)
+      if (numeric || (!asciiMode && !s->fullWidth && numericKeyTransport(ic)))
         deliverNumericText(ic, s, value);
       else
         commitText(ic, value);
@@ -1274,34 +1701,57 @@ class WeType : public InputMethodEngineV2 {
       if (!value.empty())
         rememberSpacing(ic, s, lastScalar(value));
     };
-    // Without client text there is no safe suffix to replace later. Insert
-    // numeric separators as ASCII immediately, including the trailing dot.
+    // A client without native preedit cannot own a temporary separator.
+    // Keep the established literal ASCII fallback instead of rewriting text.
     const bool numericAscii =
         autoChangeActive && s->symbolAutoState == 3 &&
-        !ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+        (!ic->capabilityFlags().test(CapabilityFlag::Preedit) ||
+         !ic->isPreeditEnabled()) &&
         (ascii == '.' || ascii == ',' || ascii == ':');
     std::string mapped = numericAscii ? std::string(1, ascii)
                                       : mappedSymbol(s, ascii, asciiMode);
-    if (autoChangeActive && !entry->pairType)
-      appendNumericCorrection(s, mapped);
+    if (autoChangeActive && s->symbolAutoState == 3 &&
+        ic->capabilityFlags().test(CapabilityFlag::Preedit) &&
+        ic->isPreeditEnabled() &&
+        (ascii == '.' || ascii == ',' || ascii == ':')) {
+      // Native preedit owns the tentative separator. The next key commits
+      // its final form once; no timer deletes previously committed text.
+      flushTextBatch(ic);
+      s->numericPreview = mapped;
+      Text preview(mapped);
+      preview.setCursor(mapped.size());
+      ic->inputPanel().setClientPreedit(preview);
+      ic->updatePreedit();
+      s->symbolAutoState = 0;
+      return true;
+    }
     auto [left, right] = splitPair(mapped);
-    if (entry->pairType && !right.empty()) {
-      if (*config_.input->symbolAutoPair) {
-        rememberPair(ic, s, ascii, right);
+    if (!customized && entry->pairType && !right.empty()) {
+      if (asciiMode) {
+        // getAppositeCharInEngMode returns the first mapped character only.
+        emit(left);
+      } else if (*config_.input->symbolAutoPair && symbolPairPosition(context)) {
+        mapped = left + std::string(context.selected) + right;
+        rememberPair(s, ascii, right);
         if (numeric && numericKeyTransport(ic)) {
           emit(mapped);
-          for (size_t i = 1; i < utf8::length(mapped); ++i) {
-            ic->forwardKey(Key(FcitxKey_Left));
-            ic->forwardKey(Key(FcitxKey_Left), true);
-          }
+          ic->forwardKey(Key(FcitxKey_Left));
+          ic->forwardKey(Key(FcitxKey_Left), true);
         } else {
-          commitStringAtCursor(ic, mapped, 1);
+          commitStringAtCursor(ic, mapped, utf8::length(mapped) - 1);
         }
       } else if (entry->pairType == 2) {
         bool &leftNext =
             ascii == '\"' ? s->doubleQuoteLeft : s->singleQuoteLeft;
-        emit(leftNext ? left : right);
-        leftNext = !leftNext;
+        const bool opening = quoteOpens(context, left, right, leftNext);
+        emit(opening ? left : right);
+        leftNext = !opening;
+        // Fast physical keys can arrive before a Wayland client applies the
+        // previous quote. Use its updated text for the next decision, even
+        // if the old suffix happens to be the same ASCII quote character.
+        if (context.valid && (!replayView_ || replayView_->context != ic) &&
+            (virtualKeyboardCursor(ic) || replayingKeys_))
+          waitForClient(ic, s, opening ? left : right, replayingCursor_, true);
       } else {
         emit(left);
       }
@@ -1309,16 +1759,7 @@ class WeType : public InputMethodEngineV2 {
       emit(mapped);
     }
 
-    if (numericAscii)
-      s->symbolAutoState = 0;
-    else if (autoChangeActive && s->symbolAutoState == 3 && ascii == ':')
-      s->symbolAutoState = 1;
-    else if (autoChangeActive && s->symbolAutoState == 3 && ascii == ',')
-      s->symbolAutoState = 2;
-    else if (autoChangeActive && s->symbolAutoState == 3 && ascii == '.')
-      s->symbolAutoState = 4;
-    else
-      s->symbolAutoState = 0;
+    s->symbolAutoState = 0;
     return true;
   }
   static std::filesystem::path configPath() {
@@ -1363,7 +1804,6 @@ class WeType : public InputMethodEngineV2 {
         auto *s = ic->propertyFor(&factory_);
         s->englishPunctuation.reset();
         s->symbolAutoState = 0;
-        clearNumericCorrection(s);
         ic->updateUserInterface(UserInterfaceComponent::StatusArea);
       }
   }
@@ -1385,6 +1825,7 @@ class WeType : public InputMethodEngineV2 {
     return true;
   }
   void reloadSettings() {
+    finishNumericPreviews();
     std::ifstream f(configPath());
     std::string bytes(16385, '\0');
     f.read(bytes.data(), bytes.size());
@@ -1407,11 +1848,31 @@ class WeType : public InputMethodEngineV2 {
     slashPunctuation_ = !slash || json_object_get_boolean(slash);
     auto *symbolChange = wire::get(j.get(), "symbol_auto_change");
     symbolAutoChange_ = !symbolChange || json_object_get_boolean(symbolChange);
+    punctuationMappings_.fill({});
+    if (auto *mappings = wire::get(j.get(), "punctuation_overrides");
+        mappings && json_object_is_type(mappings, json_type_object)) {
+      json_object_object_foreach(mappings, key, value) {
+        const auto index = static_cast<unsigned char>(key[0]);
+        if (!wetype::isPunctuationOverrideKey(index) || key[1] ||
+            !json_object_is_type(value, json_type_string))
+          continue;
+        const std::string_view text(json_object_get_string(value),
+                                    json_object_get_string_len(value));
+        uint32_t scalar = 0;
+        if (!text.empty() &&
+            utf8::getNextChar(text.begin(), text.end(), &scalar) == text.end() &&
+            wetype::isPunctuationOverrideValue(scalar))
+          punctuationMappings_[index] = text;
+      }
+    }
+    if (j && json_object_is_type(j.get(), json_type_object))
+      json_object_object_del(j.get(), "punctuation_overrides");
     clipboardEnabled_ =
         json_object_get_boolean(wire::get(j.get(), "clipboard_enabled"));
     networkEnabled_ =
         !json_object_get_boolean(wire::get(j.get(), "standalone"));
     auto *input = config_.input.mutableValue();
+    input->cloudCandidates.setValue(boolSetting("cloud_candidates", true));
     auto mode = wire::str(j.get(), "input_mode");
     input->mode.setValue((mode == "wubi" ||
                          (mode.empty() && wire::number(j.get(), "keyboard") == 5))
@@ -1442,6 +1903,7 @@ class WeType : public InputMethodEngineV2 {
     input->largeEmoji.setValue(boolSetting("large_emoji", true));
     input->symbolEmoji.setValue(boolSetting("symbol_emoji", true));
     input->slashPunctuation.setValue(slashPunctuation_);
+    input->decimalBeforeSpace.setValue(boolSetting("decimal_before_space", false));
     input->symbolAutoChange.setValue(
         !wire::get(j.get(), "symbol_auto_change") ||
         json_object_get_boolean(wire::get(j.get(), "symbol_auto_change")));
@@ -1527,14 +1989,23 @@ class WeType : public InputMethodEngineV2 {
     voice->smartPolish.setValue(boolSetting("voice_smart_polish", true));
     voice->copyToClipboard.setValue(
         boolSetting("voice_copy_to_clipboard", true));
+    voice->showPanel.setValue(boolSetting("voice_show_panel", true));
     auto stringSetting = [&](const char *name, const char *fallback) {
       auto value = wire::str(j.get(), name);
       return value.empty() ? std::string(fallback) : value;
     };
-    voice->launchKey.setValue(Key::keyListFromString(
-        stringSetting("voice_launch_key", "Control+Super+Shift_L")));
-    voice->holdKey.setValue(Key::keyListFromString(
-        stringSetting("voice_hold_key", "Control+Super_L")));
+    auto voiceKeys = [&](const char *name, const char *fallback) {
+      auto keys = Key::keyListFromString(wire::get(j.get(), name)
+                                           ? wire::str(j.get(), name)
+                                           : std::string(fallback));
+      for (auto &key : keys)
+        key = key.normalize();
+      return keys;
+    };
+    voice->launchKey.setValue(voiceKeys("voice_launch_key", "Control+Super+Shift_L"));
+    voice->holdKey.setValue(voiceKeys("voice_hold_key", "Control+Super_L"));
+    voice->provider.setValue(wire::str(j.get(), "voice_provider") == "local" ? wetype_config::VoiceProviderMode::Local : wetype_config::VoiceProviderMode::Original);
+    voice->localModel.setValue(wire::str(j.get(), "local_voice_model", "wetype"));
     voice->microphone.setValue(stringSetting("voice_microphone", "自动检测"));
     const auto voicePunctuation =
         stringSetting("voice_punctuation", "智能标点");
@@ -1558,6 +2029,8 @@ class WeType : public InputMethodEngineV2 {
         boolSetting("traditional_switch", false));
     shortcuts->pageMinusEqual.setValue(boolSetting("page_minus_equal", true));
     shortcuts->pageBrackets.setValue(boolSetting("page_brackets", true));
+    shortcuts->candidateEdgeCharacter.setValue(
+        boolSetting("candidate_edge_character", false));
     shortcuts->pageCommaPeriod.setValue(
         boolSetting("page_comma_period", false));
     shortcuts->pageShiftTab.setValue(boolSetting("page_shift_tab", false));
@@ -1590,7 +2063,8 @@ class WeType : public InputMethodEngineV2 {
     for (const char *key : {"page_size", "vertical", "preedit_position",
                             "candidate_label_style", "candidate_size",
                             "theme_mode", "chinese_punctuation",
-                            "remember_punctuation"})
+                            "remember_punctuation", "voice_provider",
+                            "local_voice_model", "voice_show_panel"})
       if (j && json_object_is_type(j.get(), json_type_object))
         json_object_object_del(j.get(), key);
     engineSettings_ = std::move(j);
@@ -1629,7 +2103,9 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "remember_punctuation", bool(*input.rememberPunctuation));
     wire::put(json.get(), "slash_punctuation", bool(*input.slashPunctuation));
     wire::put(json.get(), "symbol_auto_change", bool(*input.symbolAutoChange));
+    wire::put(json.get(), "decimal_before_space", bool(*input.decimalBeforeSpace));
     wire::put(json.get(), "symbol_auto_pair", bool(*input.symbolAutoPair));
+    wire::put(json.get(), "cloud_candidates", bool(*input.cloudCandidates));
     wire::put(json.get(), "standalone", bool(*input.standalone));
     wire::put(json.get(), "default_language",
               std::string(*input.defaultLanguage ==
@@ -1683,11 +2159,14 @@ class WeType : public InputMethodEngineV2 {
               bool(*devices.dictionarySync));
     wire::put(json.get(), "device_phrase_sync", bool(*devices.phraseSync));
     const auto &voice = *config_.voice;
+    wire::put(json.get(), "voice_provider", std::string(*voice.provider == wetype_config::VoiceProviderMode::Local ? "local" : "original"));
+    wire::put(json.get(), "local_voice_model", *voice.localModel);
     wire::put(json.get(), "voice_launch_shortcut", bool(*voice.launchShortcut));
     wire::put(json.get(), "voice_hold_shortcut", bool(*voice.holdShortcut));
     wire::put(json.get(), "voice_smart_polish", bool(*voice.smartPolish));
     wire::put(json.get(), "voice_copy_to_clipboard",
               bool(*voice.copyToClipboard));
+    wire::put(json.get(), "voice_show_panel", bool(*voice.showPanel));
     wire::put(json.get(), "voice_launch_key",
               Key::keyListToString(*voice.launchKey));
     wire::put(json.get(), "voice_hold_key",
@@ -1714,6 +2193,8 @@ class WeType : public InputMethodEngineV2 {
               bool(*shortcuts.traditionalSwitch));
     wire::put(json.get(), "page_minus_equal", bool(*shortcuts.pageMinusEqual));
     wire::put(json.get(), "page_brackets", bool(*shortcuts.pageBrackets));
+    wire::put(json.get(), "candidate_edge_character",
+              bool(*shortcuts.candidateEdgeCharacter));
     wire::put(json.get(), "page_comma_period",
               bool(*shortcuts.pageCommaPeriod));
     wire::put(json.get(), "page_shift_tab", bool(*shortcuts.pageShiftTab));
@@ -1860,6 +2341,9 @@ class WeType : public InputMethodEngineV2 {
     auto control = wire::parse(bytes);
     if (wire::number(control.get(), "version") != 1)
       return false;
+    if (std::string_view(operation) == "start" &&
+        (wire::number(control.get(), "voice_protocol") != 2 || wire::str(control.get(), "voice_revision") != WETYPE_VOICE_REVISION))
+      return false;
     const auto address = wire::str(control.get(), "address");
     const auto prefix = "wetypex-voice-" + std::to_string(getuid()) + "-";
     sockaddr_un socketAddress{};
@@ -1876,7 +2360,7 @@ class WeType : public InputMethodEngineV2 {
     if (::connect(fd, reinterpret_cast<sockaddr *>(&socketAddress),
                 offsetof(sockaddr_un, sun_path) + 1 + address.size()) ||
         getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peerSize) ||
-        peer.uid != getuid()) {
+        peer.uid != getuid() || peer.pid != wire::number(control.get(), "pid")) {
       close(fd);
       return false;
     }
@@ -1887,6 +2371,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(message.get(), "epoch", int64_t(voiceEpoch_));
     wire::put(message.get(), "pid", int64_t(getpid()));
     wire::put(message.get(), "traditional", traditional);
+    wire::put(message.get(), "provider", std::string(*config_.voice->provider == wetype_config::VoiceProviderMode::Local ? "local" : "original"));
     const auto payload = wire::dump(message.get()) + '\n';
     bool delivered = ::send(fd, payload.data(), payload.size(),
                            MSG_NOSIGNAL | MSG_DONTWAIT) == ssize_t(payload.size());
@@ -1902,10 +2387,14 @@ class WeType : public InputMethodEngineV2 {
       voiceDaemonPid_ = peer.pid;
     return delivered;
   }
+  bool voiceAvailable() const {
+    return networkEnabled_ || *config_.voice->provider == wetype_config::VoiceProviderMode::Local;
+  }
   void primeVoice() {
     voiceWarmTick_ = now(CLOCK_MONOTONIC);
-    if (networkEnabled_ &&
-        (*config_.voice->launchShortcut || *config_.voice->holdShortcut) &&
+    if (voiceAvailable() &&
+        ((*config_.voice->launchShortcut && !config_.voice->launchKey->empty()) ||
+         (*config_.voice->holdShortcut && !config_.voice->holdKey->empty())) &&
         !voiceControl("status"))
       startProcess({WETYPE_VOICE, "status"});
   }
@@ -1922,8 +2411,6 @@ class WeType : public InputMethodEngineV2 {
       // as later typing waits behind a candidate selection. Do not discard
       // unfinished spelling when dictation starts.
       s->deferredKeys.push_back({event.rawKey(), event.isRelease(), event.time(), replayingForwarded_});
-      ic->inputPanel().setCandidateList(nullptr);
-      panel(ic, s);
       return true;
     }
     if (!fallback.empty())
@@ -1934,6 +2421,7 @@ class WeType : public InputMethodEngineV2 {
     if (voicePending_ || ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
     auto *s = state(ic);
+    flushNumericPreview(ic, s);
     if (s->vMode || s->vMenu != VMenu::None)
       cancelVMode(ic, "voice input started");
     ++s->epoch;
@@ -1958,10 +2446,18 @@ class WeType : public InputMethodEngineV2 {
     voiceStatusUntil_ = 0;
     voiceDaemonPid_ = 0;
     lastVoiceVersion_ = 0;
-    if (!voiceControl("start", s->traditional))
-      startProcess({WETYPE_VOICE, "start", std::to_string(voiceSession_),
-                    std::to_string(voiceEpoch_), voiceToken_,
-                    s->traditional ? "1" : "0"});
+    if (!voiceControl("start", s->traditional)) {
+      if (access(WETYPE_VOICE, X_OK) != 0) {
+        cancelVoice(false);
+        voiceSession_ = s->id;
+        voiceError_ = "语音组件不可用，请重启输入法以加载当前安装版本";
+        voiceStatusUntil_ = now(CLOCK_MONOTONIC) + 6000000;
+      } else {
+        startProcess({WETYPE_VOICE, "start", std::to_string(voiceSession_),
+                      std::to_string(voiceEpoch_), voiceToken_,
+                      s->traditional ? "1" : "0"});
+      }
+    }
     panel(ic, s);
   }
   void stopVoice(bool immediate = false) {
@@ -2091,8 +2587,17 @@ class WeType : public InputMethodEngineV2 {
     updateVMenu(ic, s);
     panel(ic, s);
   }
+  int candidatePreviewColumns() const {
+    // In a horizontal list several previews share the width of one row.
+    return vertical_ ? 64 : std::clamp(160 / pageSize_, 18, 40);
+  }
+  std::unique_ptr<CommonCandidateList> newCandidateList(InputContext *ic, bool hasTools) {
+    if (hasTools && candidateActionsSupported_ && usesDesktopKimpanel(ic))
+      return std::make_unique<VToolCandidateList>(++candidateGridFrame_);
+    return std::make_unique<CommonCandidateList>();
+  }
   void updateVMenu(InputContext *ic, State *s) {
-    auto list = std::make_unique<CommonCandidateList>();
+    auto list = newCandidateList(ic, s->vMenu == VMenu::Main);
     list->setPageSize(pageSize_);
     list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
     const bool nativeLabels = *config_.appearance->labelStyle ==
@@ -2102,22 +2607,15 @@ class WeType : public InputMethodEngineV2 {
                               : KeyList{});
     list->setLayoutHint(vertical_ ? CandidateLayoutHint::Vertical
                                   : CandidateLayoutHint::Horizontal);
+    const int previewColumns = candidatePreviewColumns();
     for (size_t i = 0; i < std::min<size_t>(s->vMenuEntries.size(), 5000);
          ++i) {
-      const auto &text = s->vMenuEntries[i].first;
-      size_t end = std::min<size_t>(text.size(), 120);
-      while (end < text.size() && end &&
-             (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
-        --end;
-      auto display = text.substr(0, end);
-      std::replace(display.begin(), display.end(), '\n', ' ');
-      std::replace(display.begin(), display.end(), '\r', ' ');
-      if (end < text.size())
-        display += "…";
+      auto display = candidatePreview(s->vMenuEntries[i].first, previewColumns);
       if (!nativeLabels && s->vMenu != VMenu::Main)
         display = std::to_string(i % pageSize_ + 1) + display;
       list->append<VMenuWord>(this, std::move(display), i, s->vMenuGeneration,
-                              s->epoch, s->id);
+                              s->epoch, s->id,
+                              s->vMenu == VMenu::Main ? kVTools[i].second : nullptr);
     }
     if (list->totalSize()) {
       s->candidateCursor = std::clamp(s->candidateCursor, 0, list->totalSize() - 1);
@@ -2129,10 +2627,7 @@ class WeType : public InputMethodEngineV2 {
   }
   void mainVMenu(InputContext *ic) {
     nativeVMenu(ic, VMenu::Main, "快捷工具（数字计算，空格选择）",
-                {{"计算", "calculator"},
-                 {"剪贴板", "clipboard"},
-                 {"常用语", "hotwords"},
-                 {"符号", "symbols"}});
+                {std::begin(kVTools), std::end(kVTools)});
   }
   void symbolVMenu(InputContext *ic, int groupIndex = -1) {
     auto json = menuFile(WETYPE_SYMBOLS);
@@ -2183,30 +2678,7 @@ class WeType : public InputMethodEngineV2 {
       return;
     const auto value = s->vMenuEntries[index].second;
     if (s->vMenu == VMenu::Main) {
-      if (value == "calculator") {
-        stopVModeWindow();
-        s->vCalculator = true;
-        ic->inputPanel().reset();
-        panel(ic, s);
-      } else if (value == "clipboard") {
-        auto json = menuFile(stateDirectory() / "clipboard-history.json");
-        std::vector<std::pair<std::string, std::string>> entries;
-        if (json && json_object_is_type(json.get(), json_type_array))
-          for (size_t i = 0; i < json_object_array_length(json.get()); ++i) {
-            auto *item = json_object_array_get_idx(json.get(), i);
-            if (json_object_is_type(item, json_type_string)) {
-              std::string text = json_object_get_string(item);
-              if (!text.empty() && text.size() <= 16384)
-                entries.emplace_back(text, text);
-            }
-          }
-        nativeVMenu(ic, VMenu::Clipboard, "剪贴板（退格返回）",
-                    std::move(entries));
-      } else if (value == "hotwords") {
-        nativeVMenu(ic, VMenu::Hotwords, "常用语（退格返回）", {});
-        send(ic, "hotword_list");
-      } else if (value == "symbols")
-        symbolVMenu(ic);
+      openVTool(ic, value);
     } else if (s->vMenu == VMenu::SymbolGroups) {
       symbolVMenu(ic, int(index));
     } else if (!value.empty() && value.size() <= 65536) {
@@ -2215,6 +2687,35 @@ class WeType : public InputMethodEngineV2 {
       ic->commitString(value);
       spacingBypass_ = false;
     }
+  }
+  void openVTool(InputContext *ic, std::string_view value) {
+    auto *s = state(ic);
+    s->vCalculator = false;
+    if (value == "calculator") {
+      stopVModeWindow();
+      clearVMenu(s);
+      s->vCalculator = true;
+      ic->inputPanel().reset();
+      panel(ic, s);
+    } else if (value == "clipboard") {
+      auto json = menuFile(stateDirectory() / "clipboard-history.json");
+      std::vector<std::pair<std::string, std::string>> entries;
+      if (json && json_object_is_type(json.get(), json_type_array))
+        for (size_t i = 0; i < json_object_array_length(json.get()); ++i) {
+          auto *item = json_object_array_get_idx(json.get(), i);
+          if (json_object_is_type(item, json_type_string)) {
+            std::string text = json_object_get_string(item);
+            if (!text.empty() && text.size() <= 16384)
+              entries.emplace_back(text, text);
+          }
+        }
+      nativeVMenu(ic, VMenu::Clipboard, "剪贴板（退格返回）",
+                  std::move(entries));
+    } else if (value == "hotwords") {
+      nativeVMenu(ic, VMenu::Hotwords, "常用语（退格返回）", {});
+      send(ic, "hotword_list");
+    } else if (value == "symbols")
+      symbolVMenu(ic);
   }
   void stopVModeWindow(const char *reason = "toolbar closed") {
     if (vModeSession_) {
@@ -2246,6 +2747,8 @@ class WeType : public InputMethodEngineV2 {
     auto *s = state(ic);
     if (vModeSession_ == s->id)
       stopVModeWindow(reason);
+    if (s->vMenu != VMenu::None)
+      clearVMenu(s);
     ++s->epoch;
     send(ic, "reset");
     s->vMode = false;
@@ -2314,6 +2817,20 @@ class WeType : public InputMethodEngineV2 {
         << " relative=" << relative << " scale=" << scale << '\n';
     return true;
   }
+  bool doubleVTools(const State *s) const {
+    return *config_.shortcuts->vMode &&
+           *config_.input->mode == wetype_config::InputMode::DoublePinyin &&
+           Key(FcitxKey_v).checkKeyList(*config_.shortcuts->vModeKeys) &&
+           !s->english && !s->vMode && s->preedit == "v" && s->cursor == 1;
+  }
+  int vToolCount(const State *s) const {
+    return doubleVTools(s) ? int(std::size(kVTools)) : 0;
+  }
+  bool vModeShortcut(const Key &key) const {
+    return *config_.shortcuts->vMode &&
+           *config_.input->mode != wetype_config::InputMode::Wubi &&
+           key.checkKeyList(*config_.shortcuts->vModeKeys);
+  }
   bool bareVEnabled() const {
     return *config_.shortcuts->vMode &&
            *config_.input->mode == wetype_config::InputMode::Pinyin &&
@@ -2347,7 +2864,6 @@ class WeType : public InputMethodEngineV2 {
     s->preedit.clear();
     s->cursor = 0;
     s->symbolAutoState = 0;
-    clearNumericCorrection(s);
     clearDisplayState(s);
     ic->inputPanel().setCandidateList(nullptr);
     for (size_t i = 1; i < prefix.size(); ++i) {
@@ -2481,6 +2997,31 @@ class WeType : public InputMethodEngineV2 {
            ic->capabilityFlags().test(CapabilityFlag::Preedit) &&
            ic->isPreeditEnabled();
   }
+  static bool nativeEnglishField(InputContext *ic) {
+    if (ic->capabilityFlags().test(CapabilityFlag::NoSpellCheck))
+      return true;
+    // Electron's X11 IM bridge does not propagate the editor's spellcheck=false
+    // hint. Keep native key events for VS Code so its own quote pairing and
+    // IntelliSense trigger characters can run.
+    auto program = ic->program();
+    const auto slash = program.find_last_of('/');
+    if (slash != std::string::npos)
+      program.erase(0, slash + 1);
+    std::transform(program.begin(), program.end(), program.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    constexpr std::string_view desktop = ".desktop";
+    if (program.size() > desktop.size() &&
+        program.compare(program.size() - desktop.size(), desktop.size(),
+                        desktop) == 0)
+      program.resize(program.size() - desktop.size());
+    return program == "code" || program == "code-insiders" ||
+           program == "code-oss" || program == "vscode" ||
+           program == "codium" || program == "codium-insiders" ||
+           program == "com.visualstudio.code" ||
+           program == "com.visualstudio.code.insiders" ||
+           program == "com.vscodium.codium" ||
+           program == "com.vscodium.codium-insiders";
+  }
   static bool englishCompletionField(InputContext *ic) {
     constexpr auto blocked =
         uint64_t(CapabilityFlag::Password) | uint64_t(CapabilityFlag::Sensitive) |
@@ -2488,7 +3029,8 @@ class WeType : public InputMethodEngineV2 {
         uint64_t(CapabilityFlag::Email) | uint64_t(CapabilityFlag::Digit) |
         uint64_t(CapabilityFlag::Number) | uint64_t(CapabilityFlag::Dialable) |
         uint64_t(CapabilityFlag::Terminal);
-    return !(ic->capabilityFlags().toInteger() & blocked);
+    return !(ic->capabilityFlags().toInteger() & blocked) &&
+           !nativeEnglishField(ic);
   }
   bool englishCompletionEnabled(InputContext *ic, const State *s) const {
     return *config_.input->englishCompletion && !s->fullWidth &&
@@ -2576,8 +3118,7 @@ class WeType : public InputMethodEngineV2 {
                         (sym >= FcitxKey_A && sym <= FcitxKey_Z);
     const bool apostrophe = sym == FcitxKey_apostrophe &&
                             !s->englishWord.empty() &&
-                            s->englishWord.back() != '\'' &&
-                            s->pendingPairKey != '\'';
+                            s->englishWord.back() != '\'';
     if (!commandModifiers && (letter || apostrophe)) {
       if (s->englishWord.empty() && !englishDictionary().available()) {
         auto *spell = spellAddon();
@@ -2636,6 +3177,8 @@ class WeType : public InputMethodEngineV2 {
         return true;
       }
     }
+    if (s->englishWord.empty())
+      return false;
     if (!commandModifiers && sym >= 0x20 && sym <= 0x7e) {
       const char ascii = char(sym);
       const auto *entry = punctuationEntry(ascii);
@@ -2670,48 +3213,66 @@ class WeType : public InputMethodEngineV2 {
   void panel(InputContext *ic, State *s) {
     // The insertion must reach the client before its preedit is replaced.
     flushTextBatch(ic);
-    const bool inlinePreedit = inlinePreeditEnabled(ic);
+    const bool inlinePreedit = !s->numericPreview.empty() || inlinePreeditEnabled(ic);
     const bool englishPreedit = !s->englishWord.empty();
     if (englishPreedit)
       updateEnglishCandidates(ic, s);
     const bool voice = voicePending_ && voiceSession_ == s->id &&
                        voiceEpoch_ == s->epoch;
-    const auto candidates = ic->inputPanel().candidateList();
-    if (s->preedit.empty() || inlinePreedit || voice || s->vMode ||
-        s->vMenu != VMenu::None) {
+    const bool localPreedit =
+        voice || englishPreedit || !s->numericPreview.empty() || s->vMode ||
+        s->vMenu != VMenu::None;
+    if (!localPreedit && s->selectionPending && s->seq > s->applied &&
+        !failed_) {
+      // Preserve the current panel while a commit/selection reply is in
+      // flight. Stripping candidates before the reply arrives shrinks a
+      // candidate-preedit popup into a preedit-only box, causing Wayland
+      // compositors to reposition and flash it right before it closes.
       s->initialPanelDeadline = 0;
-      s->initialPanelShown = false;
-    } else if (!s->initialPanelShown &&
-               (!candidates || !candidates->size()) &&
-               s->inputSeq > s->applied && !failed_) {
+      return;
+    }
+    const bool pendingSpelling = !localPreedit && !s->preedit.empty() &&
+                                 s->inputSeq > s->applied && !failed_;
+    const auto candidates = ic->inputPanel().candidateList();
+    const bool keepCandidates = pendingSpelling && candidates && candidates->size();
+    if (keepCandidates) {
+      s->initialPanelDeadline = 0;
+      if (inlinePreedit) {
+        // Fcitx can commit inline preedit when focus leaves. Update the
+        // application's spelling without repainting the desktop popup.
+        const bool nativeSpelling = !s->displayPreedit.empty();
+        const auto &spelling = nativeSpelling ? s->displayPreedit : s->preedit;
+        Text text(spelling);
+        text.setCursor(std::min(spelling.size(),
+                                nativeSpelling ? s->displayCursor : s->cursor));
+        ic->inputPanel().setClientPreedit(text);
+        ic->updatePreedit();
+      }
+      return;
+    }
+    if (pendingSpelling && !inlinePreedit &&
+               s->initialPanelInputSeq != s->inputSeq) {
       const auto time = now(CLOCK_MONOTONIC);
       if (!s->initialPanelDeadline) {
-        // Usually the real core replies within a millisecond. Let that
-        // reply populate the first popup instead of mapping a tiny window.
-        // One frame bounds feedback for a slow or still-starting core.
+        // Show a spelling-only fallback on slow or cold starts. A visible
+        // candidate frame above keeps its spelling until the core updates both.
         s->initialPanelDeadline = time + 16000;
         if (timer_) {
           timer_->setAccuracy(1000);
           timer_->setTime(std::min(timer_->time(), s->initialPanelDeadline));
         }
       }
-      if (time < s->initialPanelDeadline) {
-        const bool visible = !ic->inputPanel().empty();
-        ic->inputPanel().reset();
-        ic->updatePreedit();
-        if (visible)
-          ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+      if (time < s->initialPanelDeadline)
         return;
-      }
-      s->initialPanelShown = true;
+      s->initialPanelInputSeq = s->inputSeq;
       s->initialPanelDeadline = 0;
     } else {
-      s->initialPanelShown = true;
       s->initialPanelDeadline = 0;
     }
+    const bool showVoicePanel = *config_.voice->showPanel;
     Text aux;
-    if (voice)
-      aux = Text("语音输入 " + std::string(voiceLevel_ / 12, '|'));
+    if (voice && showVoicePanel)
+      aux = Text("🎙 语音输入 " + std::string(voiceLevel_ / 12, '|'));
     else if (s->vMenu != VMenu::None)
       aux = Text(s->vMenuTitle);
     else if (s->vCalculator)
@@ -2721,27 +3282,35 @@ class WeType : public InputMethodEngineV2 {
     ic->inputPanel().setAuxUp(aux);
     const std::string displayed =
         voice ? voiceText_
+        : !s->numericPreview.empty() ? s->numericPreview
         : englishPreedit ? s->englishWord
         : !s->displayPreedit.empty() ? s->displayPreedit
-        : !s->vMode && *config_.input->mode == wetype_config::InputMode::Pinyin
+        : !pendingSpelling && !s->vMode &&
+              *config_.input->mode == wetype_config::InputMode::Pinyin
             ? formatPinyinPreedit(s->preedit)
             : s->preedit;
     // Text("") contains one empty segment and is not empty to Fcitx UI.
     Text text;
     if (!displayed.empty()) {
-      text.append(displayed);
+      // A partial transcript is a preview. Fcitx commits ordinary client
+      // preedit before focus-out reaches deactivate(), which would otherwise
+      // accept the partial even though the voice session is cancelled.
+      text.append(displayed, voice ? TextFormatFlag::DontCommit
+                                   : TextFormatFlag::NoFlag);
       text.setCursor(
-          voice || englishPreedit ? displayed.size()
+          voice || englishPreedit || !s->numericPreview.empty() ? displayed.size()
           : !s->displayPreedit.empty()
               ? std::min(s->displayCursor, displayed.size())
               : displayCursorForRaw(s->preedit, displayed, s->cursor));
     }
     ic->inputPanel().setClientPreedit(inlinePreedit ? text : Text());
     // Clients without inline preedit (including some terminal setups) need
-    // to see the composition in the input panel.
-    ic->inputPanel().setPreedit(inlinePreedit ? Text() : text);
+    // to see the composition in the input panel unless voice panel output is
+    // explicitly suppressed for an external indicator/HUD.
+    ic->inputPanel().setPreedit(
+        inlinePreedit || (voice && !showVoicePanel) ? Text() : text);
     Text status;
-    if (voice)
+    if (voice && showVoicePanel)
       status.append(voicePhase_ == "polishing"
                         ? "正在整理… Enter 立即上屏 · Esc 取消"
                     : voiceRecording_
@@ -2749,7 +3318,8 @@ class WeType : public InputMethodEngineV2 {
                         : "正在识别… Enter 立即上屏 · Esc 取消");
     else if (voiceSession_ == s->id && voiceStatusUntil_)
       status.append(voiceError_);
-    else if (!englishPreedit && !displayed.empty() && (failed_ || !ready_))
+    else if (!englishPreedit && s->numericPreview.empty() &&
+             !displayed.empty() && (failed_ || !ready_))
       status.append(failed_ ? "WeTypeX 核心正在恢复…" : "WeTypeX 核心启动中…");
     ic->inputPanel().setAuxDown(status);
     if (s->preedit.empty() && !englishPreedit && !s->vMode)
@@ -2793,12 +3363,13 @@ class WeType : public InputMethodEngineV2 {
       for (const auto &[id, ref] : contexts_)
         if (auto *ic = ref.get()) {
           const auto *s = ic->propertyFor(&factory_);
-          if (!s->preedit.empty() || !s->englishWord.empty() || s->vMode ||
+          if (!s->preedit.empty() || !s->englishWord.empty() ||
+              !s->numericPreview.empty() || s->vMode ||
               s->vMenu != VMenu::None ||
               s->seq != s->applied || s->selectionPending ||
               !s->deferredKeys.empty() || !s->cursorKeys.empty() ||
-              s->pendingCursorSteps || s->pendingClientKey || s->pendingNumericReplay ||
-              !s->forwardedKeys.empty() || !s->pendingNumericText.empty() ||
+              s->pendingCursorSteps || s->pendingClientKey ||
+              !s->forwardedKeys.empty() ||
               modifiersHeld(instance_, ic, s, true))
             return false;
         }
@@ -2871,6 +3442,8 @@ class WeType : public InputMethodEngineV2 {
         auto *s = ic->propertyFor(&factory_);
         ++s->epoch;
         s->seq = s->applied = s->inputSeq = s->appliedUpdate = 0;
+        s->initialPanelInputSeq = 0;
+        s->initialPanelDeadline = 0;
         s->cloudPollUntil = 0;
         if (s->active && ic->hasFocus()) {
           ic->inputPanel().reset();
@@ -2967,10 +3540,9 @@ class WeType : public InputMethodEngineV2 {
         s->heldModifierKeys.clear();
         ++s->epoch;
         s->seq = s->applied = s->inputSeq = 0;
+        s->initialPanelInputSeq = 0;
         s->appliedUpdate = 0;
         s->initialPanelDeadline = 0;
-        s->initialPanelShown = false;
-        clearNumericCorrection(s);
         s->selectionPending = false;
         s->deferredKeys.clear();
         s->modifierCandidate = Key();
@@ -2983,7 +3555,6 @@ class WeType : public InputMethodEngineV2 {
         s->cloudPollUntil = 0;
         s->pendingPairKey = 0;
         s->pendingPairRight.clear();
-        s->outerPairs.clear();
         s->symbolAutoState = 0;
         if (s->active) {
           ic->inputPanel().reset();
@@ -3101,8 +3672,13 @@ class WeType : public InputMethodEngineV2 {
     // Cloud-result polls refresh that same list and must preserve the user's
     // position; every actual engine operation starts again from the first
     // candidate, as on the native Windows/macOS clients.
-    if (std::string_view(op) != "poll")
+    if (std::string_view(op) != "poll") {
       s->candidatePage = s->candidateCursor = 0;
+      s->candidateGrid = false;
+      s->candidateTotal = 0;
+      s->candidateFetch = 0;
+      s->pendingCandidateRow = -1;
+    }
     if (std::string_view(op) != "select" && std::string_view(op) != "poll") {
       s->selectionPending = false;
       s->deferredKeys.clear();
@@ -3123,6 +3699,8 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "epoch", int64_t(s->epoch));
     wire::put(json.get(), "op", std::string(op));
     wire::put(json.get(), "candidate_updates", true);
+    if (canExpandCandidates(ic, s))
+      wire::put(json.get(), "extended_candidates", true);
     wire::put(json.get(), "key", key);
     wire::put(json.get(), "index", int64_t(index));
     wire::put(json.get(), "revision", revision);
@@ -3132,6 +3710,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "before", op == std::string("predict") ? key : "");
     wire::put(json.get(), "chinese_punctuation", int64_t(!englishPunctuation(s)));
     const auto &inputConfig = *config_.input;
+    wire::put(json.get(), "cloud_candidates", bool(*inputConfig.cloudCandidates));
     wire::put(json.get(), "keyboard",
               int64_t(*inputConfig.mode == wetype_config::InputMode::Wubi ? 5 : 0));
     static const int doubleSchemes[] = {5, 1, 2, 3, 4, 6, 7};
@@ -3160,7 +3739,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "symbol_emoji", bool(*inputConfig.symbolEmoji));
     wire::put(json.get(), "v_mode",
               bool(*config_.shortcuts->vMode) &&
-                  *config_.input->mode == wetype_config::InputMode::Pinyin);
+                  *inputConfig.mode != wetype_config::InputMode::Wubi);
     wire::put(json.get(), "fuzzy_nl", bool(*inputConfig.fuzzyNl));
     wire::put(json.get(), "fuzzy_rl", bool(*inputConfig.fuzzyRl));
     wire::put(json.get(), "fuzzy_hf", bool(*inputConfig.fuzzyHf));
@@ -3202,10 +3781,6 @@ class WeType : public InputMethodEngineV2 {
     if (operation == "select" || operation == "punctuation" ||
         operation == "raw" || operation == "reconfigure" || wubiMayCommit)
       s->selectionPending = true;
-    if (operation == "punctuation") {
-      ic->inputPanel().setCandidateList(nullptr);
-      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
-    }
     activity_ = now(CLOCK_MONOTONIC);
     flush();
     return child_ > 0 && write_ >= 0;
@@ -3276,7 +3851,7 @@ class WeType : public InputMethodEngineV2 {
         cursorCommitPosition >= 0 &&
         size_t(cursorCommitPosition) <= utf8::length(cursorCommit);
     const bool mergeCursorCommit =
-        hasCursorCommit && std::string_view(ic->frontend()) == "ibus";
+        hasCursorCommit && virtualKeyboardCursor(ic);
     std::string cursorPrefix;
     const bool previousSpacingBypass = spacingBypass_;
     spacingBypass_ |= json_object_get_boolean(wire::get(j.get(), "preserve_spacing"));
@@ -3293,7 +3868,7 @@ class WeType : public InputMethodEngineV2 {
     if (!mergeCursorCommit)
       spacingBypass_ = previousSpacingBypass;
     if (hasCursorCommit) {
-      // GNOME's Wayland text-input client can replace pending text when
+      // Wayland clients can replace or recommit pending preedit when
       // multiple commits arrive before the next done event. Submit the
       // selected word and its bracket pair together, with the caret offset
       // adjusted for the prefix, so neither part can overwrite the other.
@@ -3330,19 +3905,124 @@ class WeType : public InputMethodEngineV2 {
             s->cursorStops.push_back(size_t(stop));
         }
       }
-    s->revision = wire::number(j.get(), "revision");
-    s->candidates.reset(json_object_get(wire::get(j.get(), "candidates")));
-    s->cloudFlags.reset(json_object_get(wire::get(j.get(), "cloud")));
+    const auto revision = uint64_t(wire::number(j.get(), "revision"));
+    const auto offset = size_t(std::max<int64_t>(0, wire::number(j.get(), "candidate_offset")));
+    auto *incoming = wire::get(j.get(), "candidates");
+    auto *flags = wire::get(j.get(), "cloud");
+    const auto loaded = candidateArraySize(s->candidates.get());
+    const bool mayExpand = canExpandCandidates(ic, s);
+    if (seq >= s->candidateFetch)
+      s->candidateFetch = 0;
+    if (!mayExpand || revision != s->revision)
+      s->pendingCandidateRow = -1;
+    if (!offset && (!mayExpand || revision != s->revision || !s->candidates ||
+                    candidateArraySize(incoming) >= loaded)) {
+      s->candidates.reset(json_object_get(incoming));
+      s->cloudFlags.reset(json_object_get(flags));
+    } else if (mayExpand && offset == loaded && revision == s->revision &&
+               s->candidates && s->cloudFlags &&
+               candidateArraySize(incoming) == candidateArraySize(flags)) {
+      for (size_t i = 0; i < candidateArraySize(incoming); ++i) {
+        json_object_array_add(s->candidates.get(),
+            json_object_get(json_object_array_get_idx(incoming, i)));
+        json_object_array_add(s->cloudFlags.get(),
+            json_object_get(json_object_array_get_idx(flags, i)));
+      }
+    }
+    s->revision = revision;
+    s->candidateTotal = std::clamp<int64_t>(
+        wire::number(j.get(), "candidate_total",
+                     int64_t(candidateArraySize(s->candidates.get()))),
+        0, INT_MAX - int(std::size(kVTools)));
+    if (s->pendingCandidateRow >= 0) {
+      const int target = s->pendingCandidateRow * pageSize_;
+      if (target < candidateDisplayCount(s)) {
+        s->candidateCursor = target;
+        s->candidatePage = s->pendingCandidateRow;
+        s->pendingCandidateRow = -1;
+      } else if (target >= s->candidateTotal + vToolCount(s)) {
+        s->pendingCandidateRow = -1;
+      }
+    }
     updateCandidates(ic, s);
     panel(ic, s);
+    if (s->pendingCandidateRow >= 0 && offset && candidateArraySize(incoming))
+      fetchMoreCandidates(ic, s);
     auto deferred = std::move(s->deferredKeys);
     s->deferredKeys.clear();
     replayDeferredKeys(ic, std::move(deferred));
   }
 
+  bool usesDesktopKimpanel(InputContext *ic) const {
+    return instance_->userInterfaceManager().currentUI() == "kimpanel" &&
+           usesDesktopCandidatePanel(ic);
+  }
+
+  bool canExpandCandidates(InputContext *ic, const State *s) const {
+    return candidateGridRows_ > 1 && !s->vMode && s->vMenu == VMenu::None &&
+           *config_.input->mode != wetype_config::InputMode::Wubi && usesDesktopKimpanel(ic);
+  }
+
+  void fetchMoreCandidates(InputContext *ic, State *s) {
+    const auto loaded = candidateArraySize(s->candidates.get());
+    if (canExpandCandidates(ic, s) && loaded && loaded < size_t(s->candidateTotal) &&
+        !s->candidateFetch && !s->selectionPending && s->inputSeq <= s->applied &&
+        send(ic, "poll", "", int(loaded), s->revision))
+      s->candidateFetch = s->seq;
+  }
+
+  int candidateDisplayCount(const State *s) const {
+    const int loaded = int(candidateArraySize(s->candidates.get())) + vToolCount(s);
+    // An incomplete row at a transport boundary will be completed by the
+    // next batch. A short final row is shown only at the actual end.
+    return loaded >= pageSize_ && loaded < s->candidateTotal + vToolCount(s)
+               ? loaded - loaded % pageSize_ : loaded;
+  }
+
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+  void refreshKimpanelCandidates() {
+    instance_->inputContextManager().foreachFocused([this](InputContext *ic) {
+      auto *s = state(ic);
+      if (s->active && !s->english && !s->selectionPending &&
+          s->inputSeq <= s->applied &&
+          !ic->capabilityFlags().test(CapabilityFlag::Password) &&
+          usesDesktopKimpanel(ic) && !s->preedit.empty() &&
+          s->vMenu == VMenu::None) {
+        if (!canExpandCandidates(ic, s)) {
+          s->candidateGrid = false;
+          s->pendingCandidateRow = -1;
+        }
+        updateCandidates(ic, s);
+        panel(ic, s);
+      }
+      return true;
+    });
+  }
+#endif
+
   void updateCandidates(InputContext *ic, State *s) {
-    auto list = std::make_unique<CommonCandidateList>();
-    list->setPageSize(pageSize_);
+    auto *candidates = s->candidates.get();
+    const int nativeCount = int(std::min(size_t(INT_MAX - std::size(kVTools)),
+                                        candidateArraySize(candidates)));
+    const int tools = vToolCount(s);
+    auto list = newCandidateList(ic, tools > 0);
+    const int toolsStart = std::min(2, nativeCount);
+    s->candidateGrid = s->candidateGrid && (nativeCount || tools) &&
+                       canExpandCandidates(ic, s);
+    const int loaded = s->candidateGrid ? candidateDisplayCount(s)
+                                        : std::min(50, nativeCount) + tools;
+    if (s->candidateGrid) {
+      s->candidateCursor = std::clamp(s->candidateCursor, 0, std::max(0, loaded - 1));
+      s->candidatePage = s->candidateCursor / pageSize_;
+    }
+    const int totalRows = loaded ? (loaded - 1) / pageSize_ + 1 : 0;
+    const int firstRow = std::clamp(s->candidatePage - candidateGridRows_ + 1,
+                                    0, std::max(0, totalRows - candidateGridRows_));
+    s->candidateGridStart = s->candidateGrid ? firstRow * pageSize_ : 0;
+    const int end = s->candidateGrid
+                        ? std::min(loaded, s->candidateGridStart + candidateGridRows_ * pageSize_)
+                        : loaded;
+    list->setPageSize(s->candidateGrid ? candidateGridRows_ * pageSize_ : pageSize_);
     list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
     const bool nativeLabels = *config_.appearance->labelStyle ==
                               wetype_config::CandidateLabelStyle::Fcitx;
@@ -3350,39 +4030,54 @@ class WeType : public InputMethodEngineV2 {
         nativeLabels ? Key::keyListFromString("1 2 3 4 5 6 7 8 9") : KeyList{});
     list->setLayoutHint(vertical_ ? CandidateLayoutHint::Vertical
                                   : CandidateLayoutHint::Horizontal);
-    auto *candidates = s->candidates.get();
+    if (s->candidateGrid) {
+      const auto frame = (++candidateGridFrame_ & kCandidateGridFrameMask) << 4;
+      list->setLayoutHint(static_cast<CandidateLayoutHint>(
+          kCandidateGridLayout | frame | uint32_t(pageSize_)));
+      std::vector<std::string> labels;
+      for (int i = s->candidateGridStart; i < end; ++i) {
+        const auto digit = std::to_string(i % pageSize_ + 1);
+        labels.push_back(i / pageSize_ == s->candidatePage
+                             ? nativeLabels ? digit + ". " : digit
+                             : " ");
+      }
+      list->setLabels(labels);
+    }
     auto *cloudFlags = s->cloudFlags.get();
     const bool wechat = wetype::WeChatEmoticons::isWeChat(ic->program());
-    if ((!s->preedit.empty() || s->vMode) && candidates &&
-        json_object_is_type(candidates, json_type_array))
-      for (size_t i = 0;
-           i < std::min(size_t(50), json_object_array_length(candidates));
-           i++) {
-        auto *v = json_object_array_get_idx(candidates, i);
-        if (json_object_is_type(v, json_type_string) &&
-            json_object_get_string_len(v)) {
-          bool cloud = false;
-          if (cloudFlags && json_object_is_type(cloudFlags, json_type_array) &&
-              i < json_object_array_length(cloudFlags)) {
-            auto *flag = json_object_array_get_idx(cloudFlags, i);
-            cloud = json_object_is_type(flag, json_type_boolean) &&
-                    json_object_get_boolean(flag);
-          }
-          std::string display =
-              nativeLabels ? std::string{}
-                           : std::to_string(list->totalSize() % pageSize_ + 1);
-          if (cloud)
-            display += "☁";
-          auto text = std::string_view(json_object_get_string(v),
-                                       json_object_get_string_len(v));
-          const auto *emoticon = wechat ? wechatEmoticons_.find(text) : nullptr;
-          if (emoticon && wechatFont_)
-            display += utf8::UCS4ToUTF8(emoticon->codepoint) + " ";
-          display += text;
-          list->append<Word>(this, std::move(display), i, s->revision);
+    const int previewColumns = candidatePreviewColumns();
+    if (!s->preedit.empty() || s->vMode) {
+      for (int slot = s->candidateGridStart; slot < end; ++slot) {
+        std::string display =
+            nativeLabels || s->candidateGrid ? std::string{}
+                : std::to_string(list->totalSize() % pageSize_ + 1);
+        if (slot >= toolsStart && slot < toolsStart + tools) {
+          const auto &[name, action] = kVTools[slot - toolsStart];
+          display += name;
+          list->append<VToolWord>(this, std::move(display), action,
+                                  s->revision, s->epoch, s->id);
+          continue;
         }
+        const size_t i = slot < toolsStart ? slot : slot - tools;
+        auto *v = json_object_array_get_idx(candidates, i);
+        if (!json_object_is_type(v, json_type_string) || !json_object_get_string_len(v))
+          continue;
+        if (candidateArraySize(cloudFlags) > i &&
+            json_object_get_boolean(json_object_array_get_idx(cloudFlags, i)))
+          display += "☁";
+        auto text = std::string_view(json_object_get_string(v),
+                                     json_object_get_string_len(v));
+        const auto *emoticon = wechat ? wechatEmoticons_.find(text) : nullptr;
+        if (emoticon && wechatFont_)
+          display += utf8::UCS4ToUTF8(emoticon->codepoint) + " ";
+        display += candidatePreview(text, previewColumns);
+        list->append<Word>(this, std::move(display), i, s->revision);
       }
-    if (list->totalSize()) {
+    }
+    if (list->totalSize() && s->candidateGrid) {
+      list->setGlobalCursorIndex(s->candidateCursor - s->candidateGridStart);
+      ic->inputPanel().setCandidateList(std::move(list));
+    } else if (list->totalSize()) {
       s->candidatePage =
           std::clamp(s->candidatePage, 0, std::max(0, list->totalPages() - 1));
       const int pageBegin = s->candidatePage * pageSize_;
@@ -3402,6 +4097,59 @@ public:
           return new State(++nextId_, ic);
         }) {
     reloadSettings();
+#ifdef WETYPE_HAVE_KIMPANEL_DBUS
+    if (auto *addon = instance_->addonManager().addon("dbus", true)) {
+      if (auto *bus = addon->call<IDBusModule::bus>()) {
+        candidateGridSelection_ = std::make_unique<CandidateGridSelection>(instance_);
+        if (bus->addObjectVTable("/wetypex/candidate_grid",
+                                 kCandidateGridService,
+                                 *candidateGridSelection_)) {
+          candidatePanelWatcher_ = std::make_unique<dbus::ServiceWatcher>(*bus);
+          candidatePanelWatch_ = candidatePanelWatcher_->watchService(
+              kCandidateGridService,
+              [this, bus](const std::string &, const std::string &, const std::string &owner) {
+                candidateRowsSignal_.reset();
+                candidateRowsRequest_.reset();
+                candidateActionsRequest_.reset();
+                candidateGridRows_ = 1;
+                candidateActionsSupported_ = false;
+                candidateGridSelection_->setPanelOwner(owner);
+                refreshKimpanelCandidates();
+                if (owner.empty())
+                  return;
+                auto receiveRows = [this](dbus::Message &message) {
+                  int32_t rows = 1;
+                  if (!message.isError() && (message >> rows)) {
+                    rows = std::clamp(rows, 1, 5);
+                    if (std::exchange(candidateGridRows_, rows) != rows)
+                      refreshKimpanelCandidates();
+                  }
+                  return true;
+                };
+                candidateRowsSignal_ = bus->addMatch(
+                    dbus::MatchRule(owner, kCandidateGridPanelPath,
+                                    kCandidateGridService, "RowsChanged"),
+                    [this, receiveRows](dbus::Message &message) {
+                      candidateRowsRequest_.reset();
+                      return receiveRows(message);
+                    });
+                auto request = bus->createMethodCall(owner.c_str(), kCandidateGridPanelPath,
+                                                     kCandidateGridService, "GetRows");
+                candidateRowsRequest_ = request.callAsync(1000000, receiveRows);
+                auto actions = bus->createMethodCall(owner.c_str(), kCandidateGridPanelPath,
+                                                     kCandidateGridService, "SupportsCandidateActions");
+                candidateActionsRequest_ = actions.callAsync(1000000, [this](dbus::Message &message) {
+                  bool supported = false;
+                  if (!message.isError() && (message >> supported) &&
+                      std::exchange(candidateActionsSupported_, supported) != supported)
+                    refreshKimpanelCandidates();
+                  return true;
+                });
+              });
+        }
+      }
+    }
+#endif
     instance_->inputContextManager().registerProperty("wetypexState",
                                                       &factory_);
     settingsAction_.setShortText("WeTypeX 设置");
@@ -3432,6 +4180,23 @@ public:
                 orig = applyAutoSpace(orig, beforeWindow(ic, s));
               rememberSpacing(ic, s, lastScalar(orig));
             });
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    xkbStateConnection_ = instance_->connect<Instance::XkbStateMaskChanged>(
+        [this](const std::string &display, const auto &, const auto &mask) {
+          auto *ic = instance_->lastFocusedInputContext();
+          if (!ic || !ic->hasFocus() || ic->display() != display ||
+              ic->capabilityFlags().test(CapabilityFlag::Password))
+            return;
+          const auto *entry = instance_->inputMethodEntry(ic);
+          if (!entry || entry->uniqueName() != "wetypex")
+            return;
+          auto *s = state(ic);
+          if (!s->active)
+            return;
+          s->capsLockFromDisplay = mask.has_value();
+          setCapsLock(ic, s, lockedCaps(mask));
+        });
+#endif
     // Fcitx global triggers run before the engine. Own explicitly configured
     // shortcuts and bare language modifiers so their ordered commits survive.
     languageModifierWatcher_ = instance_->watchEvent(
@@ -3489,37 +4254,21 @@ public:
             key.filterAndAccept();
           }
         });
-    numericWatcher_ = instance_->watchEvent(
+    surroundingWatcher_ = instance_->watchEvent(
         EventType::InputContextSurroundingTextUpdated, EventWatcherPhase::Default,
         [this](Event &event) {
           auto *ic = static_cast<InputContextEvent &>(event).inputContext();
           const auto *entry = instance_->inputMethodEntry(ic);
-          if (entry && entry->uniqueName() == "wetypex" &&
-              !state(ic)->pendingNumericText.empty())
-            scheduleNumericCorrection();
-          if (entry && entry->uniqueName() == "wetypex" &&
-              state(ic)->pendingClientKey)
+          if (!entry || entry->uniqueName() != "wetypex")
+            return;
+          auto *s = state(ic);
+          auto &quoteCaret = s->unreportedQuoteCaret;
+          if (quoteCaret && !quoteCaret->matches(ic->surroundingText()))
+            quoteCaret.reset();
+          acknowledgeCursorView(ic, s);
+          if (s->pendingClientKey || s->pendingCursorSteps)
             scheduleCursorMove();
         });
-    // Old Fcitx emits deletes immediately but queues key-event commits.
-    // Correct text outside that key transaction and retry while the client
-    // acknowledges its recently inserted numeric text.
-    numericTimer_ = instance_->eventLoop().addTimeEvent(
-        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC), 1000,
-        [this](auto *source, uint64_t) {
-          bool retry = false;
-          for (auto &[id, ref] : contexts_)
-            if (auto *ic = ref.get()) {
-              auto *s = ic->propertyFor(&factory_);
-              resolveNumericCorrection(ic, s);
-              retry |= !s->pendingNumericText.empty();
-            }
-          if (retry)
-            source->setTime(now(CLOCK_MONOTONIC) + 2000);
-          source->setEnabled(retry);
-          return true;
-        });
-    numericTimer_->setEnabled(false);
     cursorTimer_ = instance_->eventLoop().addTimeEvent(
         CLOCK_MONOTONIC, now(CLOCK_MONOTONIC), 1000,
         [this](auto *source, uint64_t time) {
@@ -3551,7 +4300,6 @@ public:
                 if (!s->active || !ic->hasFocus() ||
                     ic->capabilityFlags().test(CapabilityFlag::Password)) {
                   s->initialPanelDeadline = 0;
-                  s->initialPanelShown = false;
                 } else if (time >= s->initialPanelDeadline)
                   panel(ic, s);
                 if (s->initialPanelDeadline &&
@@ -3561,7 +4309,8 @@ public:
               focused |= s->active && ic->hasFocus() &&
                          !ic->capabilityFlags().test(CapabilityFlag::Password);
               pending |= s->active && s->seq > s->applied;
-              if (networkEnabled_ && !backendUpdates_ && ready_ && s->active && ic->hasFocus() &&
+              if (networkEnabled_ && *config_.input->cloudCandidates &&
+                  !backendUpdates_ && ready_ && s->active && ic->hasFocus() &&
                   !s->preedit.empty() && s->seq == s->applied &&
                   time < s->cloudPollUntil &&
                   time >= s->lastCloudPoll + 100000) {
@@ -3581,7 +4330,7 @@ public:
             syncTick_ = time;
             receiveVoice();
           }
-          if (focused && networkEnabled_ && !runtimePending_ && time >= voiceWarmTick_ + 60000000)
+          if (focused && voiceAvailable() && !runtimePending_ && time >= voiceWarmTick_ + 60000000)
             primeVoice();
           pollVModeWindow();
           if (*config_.update->autoUpdate &&
@@ -3606,19 +4355,22 @@ public:
   }
   std::string subModeIconImpl(const InputMethodEntry &, InputContext &ic) override {
     const auto *s = state(&ic);
-    return s->english ? "fcitx5-wetypex-en"
+    return s->english ? (s->capsLock ? "fcitx5-wetypex-en-caps"
+                                    : "fcitx5-wetypex-en")
                       : s->traditional ? "fcitx5-wetypex-traditional"
                                        : "fcitx5-wetypex-zh";
   }
   std::string subModeLabelImpl(const InputMethodEntry &, InputContext &ic) override {
     const auto *s = state(&ic);
-    return s->english ? "英" : s->traditional ? "繁" : "中";
+    return s->english ? (s->capsLock ? "A" : "a")
+                      : s->traditional ? "繁" : "中";
   }
   const Configuration *
   getConfigForInputMethod(const InputMethodEntry &) const override {
     return &config_;
   }
   void setConfig(const RawConfig &raw) override {
+    finishNumericPreviews();
     const auto before = config_;
     const auto oldTheme = *config_.appearance->theme;
     const auto oldSize = *config_.appearance->candidateSize;
@@ -3627,6 +4379,9 @@ public:
     const bool sizeChanged = *config_.appearance->candidateSize != oldSize;
     saveNativeConfig();
     applyAppearance(themeChanged, sizeChanged);
+    if (*before.voice->provider != *config_.voice->provider ||
+        *before.voice->localModel != *config_.voice->localModel)
+      cancelVoice();
     if (frontendOnly(before)) {
       refreshPresentation();
       return;
@@ -3656,6 +4411,9 @@ public:
     const auto before = config_;
     auto oldEngineSettings = std::move(engineSettings_);
     reloadSettings();
+    if (*before.voice->provider != *config_.voice->provider ||
+        *before.voice->localModel != *config_.voice->localModel)
+      cancelVoice();
     if (frontendOnly(before) && oldEngineSettings && engineSettings_ &&
         json_object_equal(oldEngineSettings.get(), engineSettings_.get())) {
       refreshPresentation();
@@ -3678,13 +4436,15 @@ public:
     }
   }
   ~WeType() override {
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    xkbStateConnection_.disconnect();
+#endif
     for (auto &[id, ref] : contexts_)
       if (auto *ic = ref.get())
         releaseForwardedKeys(ic, ic->propertyFor(&factory_));
     cancelVoice();
     languageModifierWatcher_.reset();
-    numericWatcher_.reset();
-    numericTimer_.reset();
+    surroundingWatcher_.reset();
     cursorTimer_.reset();
     timer_.reset();
     stop();
@@ -3698,6 +4458,13 @@ public:
       stopSync();
     auto *ic = e.inputContext();
     auto *current = state(ic);
+    current->capsLock = current->capsLockFromDisplay = false;
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+    if (const auto mask = instance_->xkbStateMask(ic->display())) {
+      current->capsLockFromDisplay = true;
+      current->capsLock = lockedCaps(mask);
+    }
+#endif
     if (vModeSession_ == current->id && current->vMode && vModeFocusDeadline_ &&
         now(CLOCK_MONOTONIC) >= vModeFocusDeadline_)
       cancelVMode(ic, "toolbar focus grace expired before activation");
@@ -3732,10 +4499,37 @@ public:
   void reset(const InputMethodEntry &, InputContextEvent &e) override {
     auto *ic = e.inputContext();
     auto *s = state(ic);
-    releaseForwardedKeys(ic, s);
-    clearCursorMove(s);
-    s->physicalModifiers = s->pressedShifts = 0;
-    s->heldModifierKeys.clear();
+    const auto time = now(CLOCK_MONOTONIC);
+    const bool editing = s->active && ic->hasFocus() &&
+        !ic->capabilityFlags().test(CapabilityFlag::Password) &&
+        !ic->capabilityFlags().test(CapabilityFlag::Sensitive) &&
+        s->preedit.empty() && s->englishWord.empty() && !s->selectionPending;
+    // After the client acknowledges our edit, a later reset is a new
+    // cancellation (for example a mouse selection), not its commit echo.
+    const bool cursorPending = editing && s->pendingCursorSteps &&
+        !s->cursorViewAcknowledged &&
+        (!s->cursorDeadline || time <= s->cursorDeadline);
+    const bool clientPending = editing && s->pendingClientKey && s->clientHadText &&
+        ic->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+        time < s->cursorReplayAt &&
+        (!s->clientExpected.empty() || s->symbolAutoState);
+    const auto numericState = editing ? s->symbolAutoState : 0;
+    if (!cursorPending)
+      releaseForwardedKeys(ic, s);
+    if (!clientPending && !cursorPending)
+      clearCursorMove(s);
+    else if (clientPending) {
+      s->clientResetPending = true;
+      s->clientRequireChange = true;
+    }
+    if (cursorPending) {
+      s->cursorResetPending = true;
+      if (s->cursorReplayAt)
+        s->cursorMoveReset = true;
+    } else {
+      s->physicalModifiers = s->pressedShifts = 0;
+      s->heldModifierKeys.clear();
+    }
     if (voicePending_ && voiceSession_ == s->id)
       cancelVoice();
     if (vModeSession_ == s->id)
@@ -3748,17 +4542,18 @@ public:
     s->deferredKeys.clear();
     ++s->epoch;
     s->initialPanelDeadline = 0;
-    s->initialPanelShown = false;
-    clearNumericCorrection(s);
+    s->numericPreview.clear();
     s->preedit.clear();
     s->englishWord.clear();
     s->englishCandidateCursor = 0;
     s->cursor = 0;
     clearDisplayState(s);
-    s->pendingPairKey = 0;
-    s->pendingPairRight.clear();
-    s->outerPairs.clear();
-    s->symbolAutoState = 0;
+    if (!cursorPending) {
+      s->pendingPairKey = 0;
+      s->pendingPairRight.clear();
+    }
+    s->symbolAutoState = numericState;
+    s->validateNumericState = numericState != 0;
     s->vMode = false;
     s->vCalculator = false;
     s->cloudPollUntil = 0;
@@ -3776,6 +4571,8 @@ public:
     auto *ic = e.inputContext();
     auto *s = state(ic);
     // Fcitx or the client commits inline preedit when focus leaves.
+    if (e.type() != EventType::InputContextFocusOut)
+      flushNumericPreview(ic, s);
     if (englishCompletionField(ic) &&
         (e.type() != EventType::InputContextFocusOut || !inlinePreeditEnabled(ic)))
       commitEnglishWord(ic, s);
@@ -3809,15 +4606,34 @@ public:
     commitText(ic, word);
     panel(ic, s);
   }
+  void selectDoubleVTool(InputContext *ic, const char *action, uint64_t revision,
+                         uint64_t epoch, uint64_t session) {
+    auto *s = state(ic);
+    if (!s->active || !ic->hasFocus() || s->selectionPending ||
+        s->inputSeq > s->applied || s->epoch != epoch || s->id != session ||
+        s->revision != revision || !doubleVTools(s) ||
+        ic->capabilityFlags().test(CapabilityFlag::Password))
+      return;
+    if (enterVMode(ic, s, "v", false))
+      openVTool(ic, action);
+  }
   void select(InputContext *ic, unsigned index, int64_t revision = -1) {
     auto *s = state(ic);
     if (s->selectionPending || !s->active || !ic->hasFocus() ||
         ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
-    auto *list = dynamic_cast<CommonCandidateList *>(
-        ic->inputPanel().candidateList().get());
-    if (revision >= 0 && (!list || index >= unsigned(list->totalSize())))
-      return;
+    if (revision >= 0) {
+      if (s->candidateGrid) {
+        if (uint64_t(revision) != s->revision ||
+            index >= candidateArraySize(s->candidates.get()))
+          return;
+      } else {
+        auto *list = dynamic_cast<CommonCandidateList *>(
+            ic->inputPanel().candidateList().get());
+        if (!list || index >= unsigned(list->totalSize()))
+          return;
+      }
+    }
     if (revision < 0 && s->preedit.empty())
       return;
     if (!send(ic, "select", "", index, revision))
@@ -3825,13 +4641,71 @@ public:
     s->selectionPending = true;
     s->vMode = false;
     s->vCalculator = false;
+    // Keep both client preedit and the candidate panel intact until the
+    // asynchronous select response commits the chosen text and refreshes the
+    // panel in one atomic update. Clearing client preedit early races
+    // React/contenteditable clients (notably Perplexity), while clearing only
+    // the candidate list leaves a preedit-only floating popup that jumps/flashes
+    // on Wayland compositors before disappearing.
+  }
+  bool commitCandidateEdge(InputContext *ic, State *s, bool last) {
+    auto *candidates = s->candidates.get();
+    if (!candidates || !json_object_is_type(candidates, json_type_array) ||
+        s->candidateCursor < 0)
+      return false;
+    int index = s->candidateCursor;
+    if (doubleVTools(s)) {
+      const int start = int(std::min(size_t(2), candidateArraySize(candidates)));
+      if (index >= start && index < start + vToolCount(s))
+        return false;
+      if (index >= start)
+        index -= vToolCount(s);
+    }
+    if (size_t(index) >= candidateArraySize(candidates))
+      return false;
+    auto *word = json_object_array_get_idx(candidates, index);
+    if (!json_object_is_type(word, json_type_string))
+      return false;
+    const std::string text(json_object_get_string(word),
+                           json_object_get_string_len(word));
+    const auto length = utf8::lengthValidated(text);
+    if (length == utf8::INVALID_LENGTH || length < 2)
+      return false;
+    const auto character = last ? lastScalar(text) : firstScalar(text);
+    if (!isCjk(character))
+      return false;
+    // Retain any selected prefix, then discard the remaining composition.
+    // Resetting avoids teaching the core a whole word the user did not enter.
+    auto commit = s->preedit.substr(0, std::min(s->editableBegin, s->preedit.size()));
+    commit += utf8::UCS4ToUTF8(character);
+    if (!send(ic, "reset"))
+      return false;
+    s->preedit.clear();
+    s->cursor = 0;
+    clearDisplayState(s);
     ic->inputPanel().setCandidateList(nullptr);
-    // Keep the current client preedit until the asynchronous select response
-    // commits the chosen text.  Clearing it here races React/contenteditable
-    // clients (notably Perplexity) and can overwrite the later commit.
-    // Hide the stale candidate list immediately; receive() will apply the
-    // response's empty preedit and refresh the panel.
+    commitText(ic, commit);
     panel(ic, s);
+    return true;
+  }
+  // Decisions based on the visible list must wait for the most recent
+  // spelling. Queue following presses and releases behind this event too.
+  bool deferUntilCandidates(State *s, KeyEvent &event) {
+    if (s->inputSeq <= s->applied)
+      return false;
+    s->deferredKeys.push_back({event.rawKey(), event.isRelease(), event.time(),
+                               replayingForwarded_});
+    s->selectionPending = true;
+    event.filterAndAccept();
+    return true;
+  }
+  static bool firstCandidateMatchesSpelling(const State *s) {
+    if (s->candidateCursor || !candidateArraySize(s->candidates.get()))
+      return false;
+    auto *word = json_object_array_get_idx(s->candidates.get(), 0);
+    return json_object_is_type(word, json_type_string) &&
+           size_t(json_object_get_string_len(word)) == s->preedit.size() &&
+           !strcasecmp(json_object_get_string(word), s->preedit.c_str());
   }
   bool selectByKey(InputContext *ic, int pageIndex = -1) {
     auto *s = state(ic);
@@ -3843,6 +4717,13 @@ public:
     // before its candidates arrive. The backend resolves the queued index
     // after processing those letters.
     if (s->inputSeq > s->applied) {
+      if (doubleVTools(s) && currentKeyEvent_) {
+        const auto &event = *currentKeyEvent_;
+        s->deferredKeys.push_back({event.rawKey(), event.isRelease(), event.time(),
+                                  replayingForwarded_});
+        s->selectionPending = true;
+        return true;
+      }
       const unsigned index =
           pageIndex < 0 ? unsigned(s->candidateCursor)
                         : unsigned(s->candidatePage * pageSize_ + pageIndex);
@@ -3851,19 +4732,22 @@ public:
     }
     auto candidates = ic->inputPanel().candidateList();
     auto *list = dynamic_cast<CommonCandidateList *>(candidates.get());
+    if (pageIndex < 0 && doubleVTools(s) &&
+        !candidateArraySize(s->candidates.get()) &&
+        (!list || list->cursorIndex() <= 0))
+      return send(ic, "raw");
     const int index = pageIndex < 0 && list ? std::max(list->cursorIndex(), 0)
-                                            : std::max(pageIndex, 0);
-    if (list && index < list->size()) {
+                      : s->candidateGrid ? s->candidatePage * pageSize_ -
+                                                s->candidateGridStart + pageIndex
+                                         : std::max(pageIndex, 0);
+    if (list && index >= 0 && index < list->size()) {
       list->candidate(index).select(ic);
       return true;
     }
     // A composition with no candidates can still be committed as raw text.
     if (pageIndex < 0 && !s->preedit.empty()) {
-      if (send(ic, "raw")) {
+      if (send(ic, "raw"))
         s->selectionPending = true;
-        ic->inputPanel().setCandidateList(nullptr);
-        panel(ic, s);
-      }
       return true;
     }
     return false;
@@ -3893,11 +4777,21 @@ public:
            key.checkKeyList(instance_->globalConfig().defaultNextCandidate());
   }
   std::string modeDescription(const State *s) const {
-    return std::string(s->english ? "英文" : "中文") +
-           (s->traditional ? " · 繁体" : " · 简体") +
+    return std::string(s->english ? (s->capsLock ? "英文 · 大写锁定" : "英文")
+                                  : (s->traditional ? "中文 · 繁体" : "中文 · 简体")) +
            (s->fullWidth ? " · 全角" : " · 半角") +
-           (s->english || englishPunctuation(s)
+           (s->english || (!s->fullWidth && englishPunctuation(s))
                 ? " · 英文标点" : " · 中文标点");
+  }
+#if defined(WETYPE_HAVE_XKB_STATE_MASK)
+  static bool lockedCaps(
+      const std::optional<std::tuple<uint32_t, uint32_t, uint32_t>> &mask) {
+    return mask && (std::get<2>(*mask) & uint32_t(KeyState::CapsLock));
+  }
+#endif
+  static void setCapsLock(InputContext *ic, State *s, bool locked) {
+    if (std::exchange(s->capsLock, locked) != locked && s->english)
+      ic->updateUserInterface(UserInterfaceComponent::StatusArea);
   }
   void modeChanged(InputContext *ic, State *s, bool notify = true) {
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
@@ -3906,6 +4800,7 @@ public:
       showModeInfo(instance_, ic, modeDescription(s));
   }
   void switchLanguage(InputContext *ic, State *s) {
+    flushNumericPreview(ic, s);
     if (s->vMode)
       cancelVMode(ic);
     commitEnglishWord(ic, s);
@@ -3914,7 +4809,6 @@ public:
     if (!s->preedit.empty() || s->inputSeq > s->applied) {
       if (send(ic, "raw")) {
         s->selectionPending = true;
-        ic->inputPanel().setCandidateList(nullptr);
       } else {
         if (!s->preedit.empty())
           ic->commitString(s->preedit);
@@ -3932,10 +4826,11 @@ public:
     }
     s->english = !s->english;
     s->symbolAutoState = 0;
-    clearNumericCorrection(s);
     s->modifierCandidate = Key();
-    ic->inputPanel().reset();
-    panel(ic, s);
+    if (!s->selectionPending) {
+      ic->inputPanel().reset();
+      panel(ic, s);
+    }
     modeChanged(ic, s);
   }
   void keyEvent(const InputMethodEntry &, KeyEvent &e) override {
@@ -4013,6 +4908,11 @@ public:
     }
     if (!s->active || ic->capabilityFlags().test(CapabilityFlag::Password))
       return;
+    // The lock key itself may carry the modifier state before the toggle.
+    // Older frontends can report the updated state with the next real key.
+    if (!s->capsLockFromDisplay && !replayingKeys_ && !e.isRelease() &&
+        e.origKey().code() && e.origKey().sym() != FcitxKey_Caps_Lock)
+      setCapsLock(ic, s, e.origKey().states().test(KeyState::CapsLock));
     ScopedRestore<const KeyEvent *> restoreKey(currentKeyEvent_);
     currentKeyEvent_ = &e;
     PassedKeyTracker track{this, ic, s, e};
@@ -4031,8 +4931,16 @@ public:
         s->physicalModifiers &= ~Key::keySymToStates(sym).toInteger();
       if (s->pressedShifts)
         s->physicalModifiers |= uint32_t(KeyState::Shift);
-      if (e.isRelease())
+      if (e.isRelease() && !waylandV2(ic))
         releaseForwardedKey(ic, s, e.rawKey());
+    }
+    // A passed press belongs to the client even if an IM transaction has
+    // started since. Release it immediately instead of buffering/dropping
+    // its up event and leaving the client's repeat timer running.
+    if (!replayingKeys_ && waylandV2(ic) && e.isRelease() &&
+        releaseForwardedKey(ic, s, e.rawKey())) {
+      e.filterAndAccept();
+      return;
     }
     if (!replayingKeys_) {
       if (key.isModifier()) {
@@ -4055,12 +4963,10 @@ public:
             (*config_.shortcuts->halfFull && key.checkKeyList(*config_.shortcuts->halfFullKeys)) ||
             (*config_.shortcuts->selectCtrl && bareModifier(key) &&
              (sym == FcitxKey_Control_L || sym == FcitxKey_Control_R)) ||
-            (*config_.shortcuts->vMode && !s->english &&
-             *config_.input->mode == wetype_config::InputMode::Pinyin &&
-             key.checkKeyList(*config_.shortcuts->vModeKeys)) ||
-            (networkEnabled_ &&
-             ((*config_.shortcuts->aiAssistant && key.checkKeyList(*config_.shortcuts->aiAssistantKeys)) ||
-              (*config_.voice->launchShortcut && key.checkKeyList(*config_.voice->launchKey)) ||
+            (!s->english && vModeShortcut(key)) ||
+            (networkEnabled_ && *config_.shortcuts->aiAssistant && key.checkKeyList(*config_.shortcuts->aiAssistantKeys)) ||
+            (voiceAvailable() &&
+             ((*config_.voice->launchShortcut && key.checkKeyList(*config_.voice->launchKey)) ||
               (*config_.voice->holdShortcut && key.checkKeyList(*config_.voice->holdKey))));
         // Application commands run against the text already committed. Keep
         // their position in the IME event stream too, so a Ctrl+S between a
@@ -4078,19 +4984,41 @@ public:
         return;
       }
     }
-    const auto *numericBoundarySymbol =
-        sym >= 0x20 && sym <= 0x7e ? punctuationEntry(char(sym)) : nullptr;
-    const bool numericEdit =
-        !e.isRelease() &&
-        (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete ||
-         sym == FcitxKey_Left || sym == FcitxKey_Right ||
-         sym == FcitxKey_Home || sym == FcitxKey_End ||
-         sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R ||
-         sym == FcitxKey_Return || sym == FcitxKey_KP_Enter ||
-         sym == FcitxKey_Tab ||
-         (numericBoundarySymbol && numericBoundarySymbol->pairType) ||
-         (sym >= FcitxKey_a && sym <= FcitxKey_z) ||
-         (sym >= FcitxKey_A && sym <= FcitxKey_Z));
+    if (!s->numericPreview.empty() &&
+        (!symbolAutoChange_ || s->english || englishPunctuation(s) || s->fullWidth))
+      flushNumericPreview(ic, s);
+    if (!s->numericPreview.empty() && !e.isRelease() && !key.isModifier()) {
+      s->modifierCandidate = Key();
+      const auto commands = key.states().toInteger() &
+          uint32_t(KeyState::SimpleMask) & ~uint32_t(KeyState::Shift);
+      if (!commands && sym >= FcitxKey_0 && sym <= FcitxKey_9) {
+        const auto value = s->numericPreview == "。" ? "." :
+                           s->numericPreview == "，" ? "," : ":";
+        const auto text = std::string(value) + char(sym);
+        flushNumericPreview(ic, s, false);
+        commitText(ic, text);
+        s->symbolAutoState = 3;
+        e.filterAndAccept();
+        return;
+      }
+      if (!commands && sym == FcitxKey_BackSpace) {
+        flushNumericPreview(ic, s, false);
+        e.filterAndAccept();
+        return;
+      }
+      if (!commands && sym == FcitxKey_space) {
+        const auto separator = *config_.input->decimalBeforeSpace &&
+                                   !key.states().test(KeyState::Shift) &&
+                                   s->numericPreview == "。"
+                               ? "." : s->numericPreview;
+        const auto value = separator + " ";
+        flushNumericPreview(ic, s, false);
+        commitText(ic, value);
+        e.filterAndAccept();
+        return;
+      }
+      flushNumericPreview(ic, s);
+    }
     const auto scalar = Key::keySymToUnicode(sym);
     const auto commandState = key.states().toInteger() &
                               uint32_t(KeyState::SimpleMask) &
@@ -4117,15 +5045,10 @@ public:
                        return !key.release && c >= 0x20 && c != 0x7f &&
                               !key.key.isModifier();
                      });
-    if ((!nativeClientKey && s->pendingClientKey) || s->pendingNumericReplay ||
-        (!s->pendingNumericText.empty() && numericEdit)) {
+    if (!nativeClientKey && s->pendingClientKey) {
       if (!e.isRelease())
         s->modifierCandidate = Key();
       s->cursorKeys.push_back({e.rawKey(), e.isRelease(), e.time(), replayingForwarded_});
-      if (!s->pendingClientKey) {
-        s->pendingNumericReplay = true;
-        scheduleNumericCorrection();
-      }
       e.filterAndAccept();
       return;
     }
@@ -4147,7 +5070,8 @@ public:
             (enter &&
              (queuedText || !e.rawKey().states().test(KeyState::Shift))) ||
             (queuedText &&
-             (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete));
+             (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete ||
+              sym == FcitxKey_Escape));
         if (!commands && ((scalar >= 0x20 && scalar != 0x7f) || orderedEdit)) {
           // This is a chord even if its printable key is replayed later.
           // Otherwise releasing Shift can switch language before a queued
@@ -4165,19 +5089,11 @@ public:
         replayDeferredKeys(ic, std::move(keys), true);
       }
     }
-    if (!e.isRelease() && !s->pendingNumericText.empty()) {
-      const auto commands = key.states().toInteger() &
-                            uint32_t(KeyState::SimpleMask) &
-                            ~uint32_t(KeyState::Shift);
-      const bool numeric = sym >= FcitxKey_0 && sym <= FcitxKey_9;
-      const auto *symbol = sym >= 0x20 && sym <= 0x7e
-                               ? punctuationEntry(char(sym)) : nullptr;
-      const bool continuation = (symbol && !symbol->pairType) || sym == FcitxKey_space ||
-                                sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
-      if (commands || (!numeric && !continuation))
-        clearNumericCorrection(s);
-    }
-    if (networkEnabled_ && e.rawKey().states().test(KeyState::Repeat) &&
+    // Any other edit or navigation invalidates the one-shot quote position.
+    const auto quoteCaret = !e.isRelease() && !key.isModifier()
+                                ? std::exchange(s->unreportedQuoteCaret, std::nullopt)
+                                : std::nullopt;
+    if (voiceAvailable() && e.rawKey().states().test(KeyState::Repeat) &&
         ((*config_.voice->launchShortcut &&
           key.checkKeyList(*config_.voice->launchKey)) ||
          (*config_.voice->holdShortcut &&
@@ -4195,7 +5111,6 @@ public:
     if (replayingForwarded_) {
       s->modifierCandidate = Key();
       s->symbolAutoState = 0;
-      clearNumericCorrection(s);
       clearSpacing(s);
       return;
     }
@@ -4252,7 +5167,14 @@ public:
         s->modifierCandidate = Key();
       return;
     }
-    if (networkEnabled_ && *config_.voice->launchShortcut &&
+    if (!voiceAvailable() &&
+        ((*config_.voice->launchShortcut && key.checkKeyList(*config_.voice->launchKey)) ||
+         (*config_.voice->holdShortcut && key.checkKeyList(*config_.voice->holdKey)))) {
+      showModeInfo(instance_, ic, "单机模式已开启；请在语音设置中选择本地离线识别，或关闭单机模式");
+      e.filterAndAccept();
+      return;
+    }
+    if (voiceAvailable() && *config_.voice->launchShortcut &&
         key.checkKeyList(*config_.voice->launchKey)) {
       s->modifierCandidate = Key();
       if (voiceRecording_ && voiceHold_)
@@ -4264,7 +5186,7 @@ public:
       e.filterAndAccept();
       return;
     }
-    if (networkEnabled_ && *config_.voice->holdShortcut &&
+    if (voiceAvailable() && *config_.voice->holdShortcut &&
         key.checkKeyList(*config_.voice->holdKey)) {
       s->modifierCandidate = Key();
       if (!voicePending_ && !flushBeforeVoice(ic, e))
@@ -4317,7 +5239,6 @@ public:
       }
       s->englishPunctuation = !englishPunctuation(s);
       s->symbolAutoState = 0;
-      clearNumericCorrection(s);
       const bool saved = !*config_.input->rememberPunctuation ||
                          rememberPunctuation(!*s->englishPunctuation);
       modeChanged(ic, s, saved);
@@ -4365,10 +5286,7 @@ public:
       return;
     }
     const bool hasComposition = !s->preedit.empty() || s->vMenu != VMenu::None;
-    const bool vModeKey = *config_.shortcuts->vMode &&
-                          *config_.input->mode ==
-                              wetype_config::InputMode::Pinyin &&
-                          key.checkKeyList(*config_.shortcuts->vModeKeys);
+    const bool vModeKey = vModeShortcut(key);
     const bool idleShortcut =
         (!s->english && s->vMode && vModeKey) ||
         (!hasComposition &&
@@ -4410,11 +5328,12 @@ public:
       }
     }
     if (s->english) {
+      if (!s->fullWidth && nativeEnglishField(ic))
+        return;
       if (sym >= 0x20 && sym <= 0x7e) {
         const char ascii = char(sym);
         const auto *entry = punctuationEntry(ascii);
-        if (entry &&
-            (s->fullWidth || entry->pairType || s->pendingPairKey == ascii)) {
+        if (entry && s->fullWidth) {
           commitSymbol(ic, s, ascii, true);
           e.filterAndAccept();
         } else if (s->fullWidth) {
@@ -4478,7 +5397,8 @@ public:
       ++s->cursor;
       clearDisplayState(s);
       // New cores push asynchronous candidates; older ones retain polling.
-      if (networkEnabled_ && !backendUpdates_ && character != '\'')
+      if (networkEnabled_ && *config_.input->cloudCandidates &&
+          !backendUpdates_ && character != '\'')
         s->cloudPollUntil = now(CLOCK_MONOTONIC) + 8000000;
       send(ic, "key", text);
       panel(ic, s);
@@ -4538,6 +5458,25 @@ public:
       typeCharacter(';');
       return;
     }
+    if (*config_.shortcuts->candidateEdgeCharacter &&
+        !s->preedit.empty() && !s->vMode && s->vMenu == VMenu::None &&
+        !(key.states().toInteger() & uint32_t(KeyState::SimpleMask)) &&
+        (sym == FcitxKey_bracketleft || sym == FcitxKey_bracketright) &&
+        !compositionShortcutKey(key)) {
+      if (deferUntilCandidates(s, e))
+        return;
+      if (commitCandidateEdge(ic, s, sym == FcitxKey_bracketright)) {
+        e.filterAndAccept();
+        return;
+      }
+    }
+    const bool editableSpelling = !s->preedit.empty() && !s->editableBegin &&
+        !s->fullWidth && !s->vMode && s->vMenu == VMenu::None &&
+        *config_.input->mode != wetype_config::InputMode::Wubi;
+    const bool address = editableSpelling &&
+        (ic->capabilityFlags().test(CapabilityFlag::Email) ||
+         ic->capabilityFlags().test(CapabilityFlag::Url) ||
+         s->preedit.find_first_of("@._+-") != std::string::npos);
     bool pageDown =
         sym == FcitxKey_Page_Down ||
         key.checkKeyList(instance_->globalConfig().defaultNextPage()) ||
@@ -4545,7 +5484,7 @@ public:
         (!keypadOperator && *config_.shortcuts->pageMinusEqual &&
          sym == FcitxKey_equal) ||
         (*config_.shortcuts->pageBrackets && sym == FcitxKey_bracketright) ||
-        (!keypadOperator && *config_.shortcuts->pageCommaPeriod &&
+        (!keypadOperator && !address && *config_.shortcuts->pageCommaPeriod &&
          sym == FcitxKey_period) ||
         (*config_.shortcuts->pageShiftTab &&
          !key.states().test(KeyState::Shift) && sym == FcitxKey_Tab);
@@ -4553,7 +5492,7 @@ public:
         sym == FcitxKey_Page_Up ||
         key.checkKeyList(instance_->globalConfig().defaultPrevPage()) ||
         key.checkKeyList(*config_.shortcuts->previousPageKeys) ||
-        (!keypadOperator && *config_.shortcuts->pageMinusEqual &&
+        (!keypadOperator && !address && *config_.shortcuts->pageMinusEqual &&
          sym == FcitxKey_minus) ||
         (*config_.shortcuts->pageBrackets && sym == FcitxKey_bracketleft) ||
         (!keypadOperator && *config_.shortcuts->pageCommaPeriod &&
@@ -4622,17 +5561,68 @@ public:
       return;
     }
 
-    const Key navigationKey(sym, key.states());
-    const bool horizontalNavigation = !s->vMode &&
-        (navigationKey.check(FcitxKey_Left) || navigationKey.check(FcitxKey_Right));
-    if (composing && horizontalNavigation && s->inputSeq > s->applied) {
-      // Wait for this spelling's candidates before moving their highlight.
-      // Later keys, including Space, must follow the queued arrow too.
-      s->deferredKeys.push_back({e.rawKey(), e.isRelease(), e.time(), replayingForwarded_});
-      s->selectionPending = true;
+    const bool previousCandidate =
+        key.checkKeyList(instance_->globalConfig().defaultPrevCandidate()) ||
+        sym == FcitxKey_Up;
+    const bool nextCandidate =
+        key.checkKeyList(instance_->globalConfig().defaultNextCandidate()) ||
+        sym == FcitxKey_Down;
+    const bool gridEligible = composing && canExpandCandidates(ic, s);
+    const bool collapseGrid = (!commandModifiers && sym == FcitxKey_Escape) ||
+                              (pageUp && s->candidatePage == 0);
+    if (s->candidateGrid && (!gridEligible || collapseGrid)) {
+      s->candidateGrid = false;
+      s->pendingCandidateRow = -1;
+      updateCandidates(ic, s);
+      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+      if (gridEligible) {
+        e.filterAndAccept();
+        return;
+      }
+      list = dynamic_cast<CommonCandidateList *>(ic->inputPanel().candidateList().get());
+    }
+    const int gridTotal = s->candidateTotal + vToolCount(s);
+    const bool previousRow = pageUp || (s->candidateGrid && previousCandidate);
+    const bool nextRow = pageDown || (s->candidateGrid && nextCandidate);
+    const bool horizontalGridMovement = !commandModifiers &&
+        (sym == FcitxKey_Left || sym == FcitxKey_Right);
+    if (gridEligible && list &&
+        (s->candidateGrid || (pageDown && gridTotal > pageSize_)) &&
+        (nextRow || previousRow || horizontalGridMovement)) {
+      if (deferUntilCandidates(s, e))
+        return;
+      s->candidateGrid = true;
+      const int loaded = candidateDisplayCount(s);
+      if (nextRow || previousRow) {
+        const int row = std::max(0, s->candidatePage + (nextRow ? 1 : -1));
+        const int start = row * pageSize_;
+        if (previousRow)
+          s->pendingCandidateRow = -1;
+        if (start < loaded) {
+          s->pendingCandidateRow = -1;
+          s->candidateCursor = std::min(loaded - 1, start + s->candidateCursor % pageSize_);
+          s->candidatePage = row;
+        } else if (start < gridTotal) {
+          s->pendingCandidateRow = row;
+        }
+      } else {
+        const int first = s->candidatePage * pageSize_;
+        s->candidateCursor = std::clamp(s->candidateCursor +
+            (sym == FcitxKey_Right ? 1 : -1), first, std::min(first + pageSize_, loaded) - 1);
+      }
+      updateCandidates(ic, s);
+      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+      if (loaded - s->candidateCursor <= (candidateGridRows_ + 1) * pageSize_)
+        fetchMoreCandidates(ic, s);
       e.filterAndAccept();
       return;
     }
+
+    const Key navigationKey(sym, key.states());
+    const bool horizontalNavigation = !s->vMode &&
+        (navigationKey.check(FcitxKey_Left) || navigationKey.check(FcitxKey_Right));
+    if (composing && horizontalNavigation && deferUntilCandidates(s, e))
+      return;
     // Match the original controller: at the first candidate Left edits the
     // spelling; Right edits until the caret reaches its end, then selects.
     // Wubi navigates candidates directly because it has no pinyin caret.
@@ -4703,12 +5693,6 @@ public:
       e.filterAndAccept();
       return;
     }
-    const bool previousCandidate =
-        key.checkKeyList(instance_->globalConfig().defaultPrevCandidate()) ||
-        sym == FcitxKey_Up;
-    const bool nextCandidate =
-        key.checkKeyList(instance_->globalConfig().defaultNextCandidate()) ||
-        sym == FcitxKey_Down;
     if (composing && list && (previousCandidate || nextCandidate)) {
       if (previousCandidate)
         list->prevCandidate();
@@ -4735,6 +5719,26 @@ public:
       e.filterAndAccept();
       return;
     }
+    // The desktop passes address punctuation to the core as part of the
+    // spelling. Selecting the first word here would discard the email
+    // completions and could change the case of the text before '@'.
+    const bool addressSeparator = sym == FcitxKey_period ||
+        sym == FcitxKey_underscore || sym == FcitxKey_plus ||
+        sym == FcitxKey_minus;
+    if (editableSpelling && !commandModifiers && !keypadOperator &&
+        (addressSeparator || sym == FcitxKey_at ||
+         (address && sym >= FcitxKey_0 && sym <= FcitxKey_9)) &&
+        !hasPunctuationMapping(s, char(sym), false)) {
+      const bool literal = address || sym == FcitxKey_at;
+      // A period after Chinese input still commits the word and its full
+      // stop. Wait for the current spelling before deciding between the two.
+      if (!literal && deferUntilCandidates(s, e))
+        return;
+      if (literal || firstCandidateMatchesSpelling(s)) {
+        typeCharacter(char(sym));
+        return;
+      }
+    }
     if (composing && !s->vMode &&
         (sym == FcitxKey_space || (sym >= FcitxKey_1 && sym <= FcitxKey_9))) {
       const unsigned pageIndex =
@@ -4745,6 +5749,18 @@ public:
     }
     if (commandModifiers)
       return;
+    if (composing && s->editableBegin && !s->vMode &&
+        *config_.input->mode != wetype_config::InputMode::Wubi &&
+        (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete)) {
+      // The engine may restore a selected segment to pinyin. Wait for that
+      // state before editing again or interpreting a candidate number.
+      const bool backward = sym == FcitxKey_BackSpace;
+      if ((backward || s->cursor < s->preedit.size()) &&
+          send(ic, backward ? "backspace" : "delete"))
+        s->selectionPending = true;
+      e.filterAndAccept();
+      return;
+    }
     if (composing && sym == FcitxKey_BackSpace) {
       s->cursor = std::min(s->cursor, s->preedit.size());
       if (s->cursor) {
@@ -4781,15 +5797,16 @@ public:
         e.filterAndAccept();
         return;
       }
-      send(ic, sym == FcitxKey_Escape ? "reset" : "raw");
+      const bool reset = sym == FcitxKey_Escape;
+      const bool sent = send(ic, reset ? "reset" : "raw");
       s->vMode = false;
-      if (sym == FcitxKey_Escape) {
+      if (reset || !sent) {
         s->preedit.clear();
         s->cursor = 0;
         clearDisplayState(s);
+        ic->inputPanel().setCandidateList(nullptr);
+        panel(ic, s);
       }
-      ic->inputPanel().setCandidateList(nullptr);
-      panel(ic, s);
       e.filterAndAccept();
       return;
     }
@@ -4812,7 +5829,6 @@ public:
       if (composing)
         send(ic, "punctuation", std::string(1, asciiChar), 0, -1, -1, literal);
       else {
-        appendNumericCorrection(s, literal);
         deliverNumericText(ic, s, literal);
       }
       e.filterAndAccept();
@@ -4822,68 +5838,26 @@ public:
     // SymbolAutoChangedHelper in the desktop implementation delays numeric
     // punctuation correction. Numeric punctuation is displayed in
     // Chinese form first; only another digit changes it back to ASCII.
+    if (!composing && s->validateNumericState) {
+      s->validateNumericState = false;
+      const auto context = symbolContext(ic);
+      if (!context.valid || !context.selected.empty() ||
+          context.before.empty() || context.before.back() < '0' ||
+          context.before.back() > '9')
+        s->symbolAutoState = 0;
+    }
     const bool autoChangeActive = symbolAutoChange_ && !composing &&
                                   !englishPunctuation(s) &&
                                   !s->fullWidth;
-    if (autoChangeActive && sym == FcitxKey_space &&
-        (s->symbolAutoState || !s->pendingNumericText.empty())) {
-      appendNumericCorrection(s, " ");
+    if (autoChangeActive && sym == FcitxKey_space && s->symbolAutoState) {
       s->symbolAutoState = 0;
       deliverNumericText(ic, s, " ");
       e.filterAndAccept();
       return;
     }
     if (!composing && digit && autoChangeActive) {
-      const char replacement = numericReplacement(s->symbolAutoState);
-      bool correctedBatch = false;
-      if (replacement && textBatch_ && textBatch_->context.get() == ic) {
-        auto &text = textBatch_->text;
-        const std::string previous = numericPunctuation(replacement);
-        if (text.size() > previous.size() &&
-            text.compare(text.size() - previous.size(), previous.size(),
-                         previous) == 0 &&
-            text[text.size() - previous.size() - 1] >= '0' &&
-            text[text.size() - previous.size() - 1] <= '9') {
-          text.replace(text.size() - previous.size(), previous.size(), 1,
-                       replacement);
-          clearNumericCorrection(s);
-          correctedBatch = true;
-        }
-      }
-      if (!correctedBatch && !s->pendingNumericText.empty()) {
-        if (replacement) {
-          const std::string previous = numericPunctuation(replacement);
-          auto &text = s->pendingNumericReplacement;
-          if (text.size() >= previous.size() &&
-              text.compare(text.size() - previous.size(), previous.size(),
-                           previous) == 0)
-            text.replace(text.size() - previous.size(), previous.size(), 1,
-                         replacement);
-        }
-        appendNumericCorrection(s, std::string(1, asciiChar));
-      } else if (!correctedBatch && replacement) {
-        const char *previous = numericPunctuation(replacement);
-        // Wayland clients may acknowledge committed punctuation after the
-        // next digit. Observe that exact suffix without delaying any keys.
-        if ((ic->capabilityFlags().test(CapabilityFlag::SurroundingText) ||
-             numericKeyTransport(ic)) &&
-            !ic->capabilityFlags().test(CapabilityFlag::Sensitive) &&
-            // Qt temporarily invalidates its cache while forwarded keys are
-            // pending. The timer still requires the exact unselected suffix.
-            (!ic->surroundingText().isValid() ||
-             ic->surroundingText().cursor() ==
-                 ic->surroundingText().anchor())) {
-          s->pendingNumericText = std::string(previous) + asciiChar;
-          s->pendingNumericReplacement = std::string(1, replacement) + asciiChar;
-          s->pendingNumericUntil = now(CLOCK_MONOTONIC) + 250000;
-        }
-      }
       s->symbolAutoState = 3;
-      // Keep numeric separators on the client's ordered text path.
-      // Raw key forwarding can otherwise overtake a Wayland commit.
       deliverNumericText(ic, s, std::string(1, asciiChar));
-      if (!s->pendingNumericText.empty())
-        scheduleNumericCorrection();
       e.filterAndAccept();
       return;
     } else if (!composing && (!entry || !autoChangeActive)) {
@@ -4902,24 +5876,38 @@ public:
       e.filterAndAccept();
       return;
     }
+    if (!composing && digit && numericKeyTransport(ic)) {
+      // Use the same native event queue as Chinese punctuation even with
+      // auto-conversion disabled; an unhandled digit can overtake its commit.
+      deliverNumericText(ic, s, std::string(1, asciiChar));
+      e.filterAndAccept();
+      return;
+    }
     if (!composing && entry) {
-      if (commitSymbol(ic, s, asciiChar, false))
+      if (commitSymbol(ic, s, asciiChar, false, quoteCaret))
         e.filterAndAccept();
       return;
     }
     if (composing && entry && !separator) {
+      finishPair(s);
       std::string mapped = mappedSymbol(s, asciiChar, false);
       int pairCursor = -1;
       auto [left, right] = splitPair(mapped);
-      if (entry->pairType && !right.empty()) {
-        if (*config_.input->symbolAutoPair) {
-          pairCursor = 1;
-          rememberPair(ic, s, asciiChar, right);
+      if (!hasPunctuationMapping(s, asciiChar, false) &&
+          entry->pairType && !right.empty()) {
+        auto context = symbolContext(ic);
+        // The selected candidate replaces the application's selection first.
+        // Do not wrap that old selection again after committing the word.
+        context.selected = {};
+        if (*config_.input->symbolAutoPair && symbolPairPosition(context)) {
+          pairCursor = utf8::length(mapped) - 1;
+          rememberPair(s, asciiChar, right);
         } else if (entry->pairType == 2) {
           bool &leftNext =
               asciiChar == '"' ? s->doubleQuoteLeft : s->singleQuoteLeft;
-          mapped = leftNext ? left : right;
-          leftNext = !leftNext;
+          const bool opening = quoteOpens(context, left, right, leftNext);
+          mapped = opening ? left : right;
+          leftNext = !opening;
         } else {
           mapped = left;
         }
@@ -4945,6 +5933,9 @@ void EnglishCompletionWord::select(InputContext *ic, bool trailingSpace) const {
 }
 void VMenuWord::select(InputContext *ic) const {
   engine_->selectVMenu(ic, index_, generation_, epoch_, session_);
+}
+void VToolWord::select(InputContext *ic) const {
+  engine_->selectDoubleVTool(ic, action_, revision_, epoch_, session_);
 }
 class Factory : public AddonFactory {
   AddonInstance *create(AddonManager *m) override {

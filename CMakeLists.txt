@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(fcitx5-wetypex VERSION 3.0.1.684 LANGUAGES C CXX)
+project(fcitx5-wetypex VERSION 3.0.3.697 LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/packaging/PKGBUILD.in")
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/PKGBUILD.in"
   WETYPE_PACKAGE_RELEASE_LINE REGEX "^pkgrel=[0-9]+$")
 string(REGEX REPLACE "^pkgrel=" "" WETYPE_PACKAGE_RELEASE "${WETYPE_PACKAGE_RELEASE_LINE}")
@@ -25,6 +27,7 @@ find_package(Fcitx5Config REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
 find_package(Fcitx5ModuleClipboard REQUIRED)
 find_package(Fcitx5ModuleSpell REQUIRED)
+find_package(Fcitx5ModuleDBus QUIET)
 find_package(LibIMEPinyin 1.0.11 REQUIRED)
 include(cmake/TargetSysroot.cmake)
 find_package(PkgConfig REQUIRED)
@@ -87,11 +90,14 @@ if(NOT WETYPE_LAYER_SHELL STREQUAL "OFF")
 endif()
 add_executable(fcitx5-wetypex-settings src/settings/main.cpp)
 target_link_libraries(fcitx5-wetypex-settings PRIVATE ${WETYPE_QT_PACKAGE}::Widgets ${WETYPE_QT_PACKAGE}::DBus ${WETYPE_QT_PACKAGE}::Network ${WETYPE_QT_PACKAGE}::Svg)
+target_link_libraries(fcitx5-wetypex-settings PRIVATE Fcitx5Qt${WETYPE_UI_QT_MAJOR}::WidgetsAddons Fcitx5::Utils)
 target_compile_definitions(fcitx5-wetypex-settings PRIVATE
   WETYPE_ACCOUNT_TOOL="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-account"
   WETYPE_BACKEND="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-backend"
   WETYPE_TRANSFER="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-transfer"
   WETYPE_SETUP="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-setup"
+  WETYPE_UPDATE="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-update"
+  WETYPE_VOICE_TOOL="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-voice"
   WETYPE_RUNTIME_PROFILES="${CMAKE_INSTALL_FULL_DATADIR}/fcitx5-wetypex/runtime-profiles.json"
   WETYPE_VERSION="${PROJECT_VERSION}-${WETYPE_PACKAGE_RELEASE}")
 add_executable(fcitx5-wetypex-clipboard-set src/clipboard/main.cpp)
@@ -159,6 +165,13 @@ if(WETYPE_BUNDLED_CURL)
   include(cmake/BundledCurl.cmake)
 else()
   pkg_check_modules(CURL REQUIRED libcurl>=8.9)
+  pkg_get_variable(WETYPE_CURL_PROTOCOLS libcurl supported_protocols)
+  string(TOUPPER "${WETYPE_CURL_PROTOCOLS}" WETYPE_CURL_PROTOCOLS)
+  string(REPLACE " " ";" WETYPE_CURL_PROTOCOLS "${WETYPE_CURL_PROTOCOLS}")
+  if(WETYPE_CURL_PROTOCOLS AND
+     (NOT "WS" IN_LIST WETYPE_CURL_PROTOCOLS OR NOT "WSS" IN_LIST WETYPE_CURL_PROTOCOLS))
+    message(FATAL_ERROR "System libcurl must support WS and WSS; enable WETYPE_BUNDLED_CURL to use the pinned build.")
+  endif()
   set(WETYPE_CURL_COMPILE_FLAGS ${CURL_CFLAGS})
   set(WETYPE_CURL_LINK_FLAGS ${CURL_LDFLAGS} -lcurl)
 endif()
@@ -189,10 +202,17 @@ add_library(wetypex MODULE src/plugin/wetype.cpp)
 set_target_properties(wetypex PROPERTIES PREFIX "")
 if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL "5.1")
   # Recent Fcitx headers use span/ranges; older stable SDKs work with C++17.
-  set_target_properties(wetypex PROPERTIES CXX_STANDARD 20)
+  set_target_properties(wetypex fcitx5-wetypex-settings PROPERTIES CXX_STANDARD 20)
+endif()
+if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL "5.1.22")
+  target_compile_definitions(wetypex PRIVATE WETYPE_HAVE_XKB_STATE_MASK)
 endif()
 target_link_libraries(wetypex PRIVATE Fcitx5::Core Fcitx5::Config Fcitx5::Utils
   Fcitx5::Module::Clipboard Fcitx5::Module::Spell LibIME::Pinyin PkgConfig::JSONC)
+if(TARGET Fcitx5::Module::DBus)
+  target_link_libraries(wetypex PRIVATE Fcitx5::Module::DBus)
+  target_compile_definitions(wetypex PRIVATE WETYPE_HAVE_KIMPANEL_DBUS)
+endif()
 target_compile_definitions(wetypex PRIVATE WETYPE_LAUNCHER="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-backend")
 target_compile_definitions(wetypex PRIVATE WETYPE_SETTINGS="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-settings")
 target_compile_definitions(wetypex PRIVATE WETYPE_SYNCD="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-syncd")
@@ -207,6 +227,7 @@ target_compile_definitions(wetypex PRIVATE WETYPE_UPDATE="${CMAKE_INSTALL_FULL_B
 target_compile_definitions(wetypex PRIVATE WETYPE_SETUP="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-setup")
 target_compile_options(wetypex PRIVATE -Wall -Wextra)
 
+include(cmake/VoiceProtocol.cmake)
 configure_file(data/wetypex-addon.conf.in wetypex-addon.conf @ONLY)
 configure_file(scripts/fcitx5-wetypex-backend.sh.in fcitx5-wetypex-backend @ONLY)
 configure_file(scripts/runtime_lease.sh.in runtime-lease.sh @ONLY)
@@ -247,7 +268,7 @@ install(FILES data/fcitx5-wetypex-settings.desktop DESTINATION ${CMAKE_INSTALL_D
 install(DIRECTORY data/icons/hicolor/ DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor)
 install(PROGRAMS scripts/setup_runtime.py tools/prepare_macos_runtime.py DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/runtime-lease.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
-install(FILES scripts/wechat_emoticons.py scripts/runtime_catalog.py scripts/runtime_manager.py data/runtime-profiles.json DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+install(FILES scripts/wechat_emoticons.py scripts/runtime_catalog.py scripts/runtime_manager.py scripts/group_sync.py data/runtime-profiles.json DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
 install(FILES scripts/voice_stream.py DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
 install(FILES ${kqueue_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/fcitx5-wetypex RENAME libkqueue-LICENSE)
 install(FILES ${kqueue_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/fcitx5-wetypex RENAME libkqueue-ISC-LICENSE)
@@ -259,3 +280,47 @@ install(DIRECTORY docs/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/fcitx5-wetypex/
 set(CPACK_PACKAGE_CONTACT "WeTypeX community project")
 set(CPACK_GENERATOR TXZ)
 include(CPack)
+
+include(cmake/LocalVoice.cmake)
+
+option(WETYPE_VOICE_PAD "Build the optional desktop voice shortcut" OFF)
+if(WETYPE_VOICE_PAD)
+  if(WETYPE_FLATPAK)
+    message(FATAL_ERROR "The desktop voice shortcut requires a native installation.")
+  endif()
+  if(DEFINED WETYPE_ENABLE_VOICE AND NOT WETYPE_ENABLE_VOICE)
+    message(FATAL_ERROR "The desktop voice shortcut requires voice input support.")
+  endif()
+  pkg_check_modules(VOICE_OVERLAY REQUIRED IMPORTED_TARGET cairo fontconfig x11 xrender xext xinerama)
+  add_executable(wetypex-voice-overlay scripts/wetypex-voice-overlay.c)
+  target_link_libraries(wetypex-voice-overlay PRIVATE PkgConfig::VOICE_OVERLAY m)
+  configure_file(scripts/wetypex-voice-pad wetypex-voice-pad @ONLY)
+  configure_file(data/wetypex-voice-pad.service.in wetypex-voice-pad.service @ONLY)
+  install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/wetypex-voice-pad DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/wetypex-voice-pad.service DESTINATION lib/systemd/user)
+  install(TARGETS wetypex-voice-overlay RUNTIME DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+  if(TARGET LayerShellQt::Interface)
+    add_executable(wetypex-voice-overlay-wayland src/voice_pad_overlay.cpp)
+    target_link_libraries(wetypex-voice-overlay-wayland PRIVATE
+      ${WETYPE_QT_PACKAGE}::Widgets LayerShellQt::Interface)
+    install(TARGETS wetypex-voice-overlay-wayland
+      RUNTIME DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+  endif()
+  find_program(WETYPE_WAYLAND_SCANNER wayland-scanner)
+  pkg_check_modules(VOICE_XKBCOMMON QUIET IMPORTED_TARGET xkbcommon)
+  if(WETYPE_WAYLAND_SCANNER AND TARGET PkgConfig::VOICE_XKBCOMMON)
+    set(protocol "${CMAKE_CURRENT_SOURCE_DIR}/data/wayland/virtual-keyboard-unstable-v1.xml")
+    add_custom_command(OUTPUT virtual-keyboard.h virtual-keyboard.c
+      COMMAND "${WETYPE_WAYLAND_SCANNER}" client-header "${protocol}" virtual-keyboard.h
+      COMMAND "${WETYPE_WAYLAND_SCANNER}" private-code "${protocol}" virtual-keyboard.c
+      DEPENDS "${protocol}" VERBATIM)
+    add_executable(wetypex-voice-keyboard src/voice_pad_wayland.c
+      ${CMAKE_CURRENT_BINARY_DIR}/virtual-keyboard.c
+      ${CMAKE_CURRENT_BINARY_DIR}/virtual-keyboard.h)
+    target_include_directories(wetypex-voice-keyboard PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(wetypex-voice-keyboard PRIVATE
+      PkgConfig::WETYPE_WAYLAND PkgConfig::VOICE_XKBCOMMON)
+    install(TARGETS wetypex-voice-keyboard
+      RUNTIME DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5-wetypex)
+  endif()
+endif()

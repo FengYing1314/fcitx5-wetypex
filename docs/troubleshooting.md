@@ -78,6 +78,12 @@ fcitx5-wetypex-setup --check
 
 ## 输入与候选
 
+### Nix 安装核心时提示字体目录只读
+
+Home Manager 等声明式配置可能把 `~/.local/share/fonts` 链接到只读的 Nix store。更新器会改用 `~/.local/share/fcitx5-wetypex/fonts`，并通过专属的 `~/.config/fontconfig/conf.d/99-fcitx5-wetypex.conf` 注册原版表情字体，已有的自定义文件不会被覆盖。若字体目录和 Fontconfig 配置均不可写，核心仍可安装，表情候选暂时使用文字标签。字体文件也保留在当前运行时的 `assets/fonts/` 中，不会修改声明式字体目录。
+
+更新适配层后重新运行“下载并更新原版核心”，或执行 `fcitx5-wetypex-setup --update --download --accept-upstream-license`。先前中断的安装会恢复后继续，账户和词库沿用原有数据。
+
 ### 界面正常，但中文没有候选或无法上屏
 
 运行 `fcitx5-wetypex-account network-info`，检查 `json_c_version` 与 `utf8_json`，后者应为 `true`。json-c 0.18 的严格模式会把中文 UTF-8 字节误判为控制字符；WeTypeX 在解析前做兼容转换，同时保留严格语法、UTF-8 和尾随数据校验。`fcitx5-wetypex-setup --check` 也检查这条链路。
@@ -107,6 +113,39 @@ env GTK_IM_MODULE=fcitx application --ozone-platform=x11
 ```
 
 Arch 的模块包为 `fcitx5-gtk`，Debian/Ubuntu 通常为 `fcitx5-frontend-gtk3`，版本应与当前 Fcitx 框架匹配。可把命令写入该应用的用户级 `.desktop` 启动项，保留原命令中的路径和占位参数。这些调整只作用于对应应用。
+
+### Chrome 的地址栏与网页引号行为不同
+
+先按[自动配对标点规则](input-handling.md#自动配对标点)逐次检查输入结果。原版会根据光标前后文字和选区决定是否配对；客户端提供的上下文不同，结果也可能不同。特别是 Chromium 的部分 GTK 输入法桥接不提供周边文本，此时输入法无法确认光标是否已经位于一对符号之间。
+
+在已配置 Fcitx5 且支持 text-input-v3 的 KDE Plasma Wayland 会话中，完整退出 Chrome 后，用原生 Wayland 输入通道启动新版 Chrome 或 Chromium：
+
+```sh
+env -u GTK_IM_MODULE -u QT_IM_MODULE google-chrome-stable \
+  --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3
+```
+
+将 `google-chrome-stable` 换成实际使用的浏览器命令。已有的浏览器进程可能继续使用原来的启动参数。启用中文标点和自动配对后，在空白地址栏或网页输入框连续按三次单引号，应得到 `‘’‘|’`，其中 `|` 为光标。
+
+NixOS 的 Fcitx5 模块默认会设置 GTK 和 Qt 输入法环境变量；使用 Wayland 前端时，可在现有配置中设置：
+
+```nix
+i18n.inputMethod.fcitx5.waylandFrontend = true;
+```
+
+这一系统选项会影响 GTK 和 Qt 应用的通道选择，并保留 X11 使用的 `XMODIFIERS`；只调整 Chrome 时可使用上面的单应用启动命令，见 [NixOS 模块实现](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/nixos/modules/i18n/input-method/fcitx5.nix)。KDE 中还需在“系统设置 → 键盘 → 虚拟键盘”选择 Fcitx 5。
+
+### KWrite 或 Kate 连续输入单引号时生成多对
+
+在支持原生输入法的 KDE Plasma Wayland 会话中，先在“系统设置 → 键盘 → 虚拟键盘”选择 Fcitx 5。保存并退出现有 KWrite 窗口，然后用原生 Wayland 通道启动：
+
+```sh
+env QT_QPA_PLATFORM=wayland QT_IM_MODULE=wayland kwrite
+```
+
+Kate 使用相同命令，将 `kwrite` 换成 `kate`。此设置只作用于启动的应用。在启用中文标点和自动配对的空白文档中，按三次单引号应得到 `‘’‘|’`，其中 `|` 表示光标。
+
+Fcitx Qt 5.1.16 的 D-Bus 模块会在只查询输入提示或光标矩形时撤回周边文本。KWrite 因此可能得到 `‘‘‘|’’’`。需要继续使用 `QT_IM_MODULE=fcitx` 时，可使用包含 [Fcitx Qt 上游修正](https://github.com/fcitx/fcitx5-qt/commit/357ded98b9958e77026ae072a7340d0cd20843a9)的模块。WeTypeX 依据客户端提供的有效上下文决定配对和选区包裹。
 
 ### Wayland 下 V 快捷栏不显示或闪退
 
@@ -139,6 +178,10 @@ fcitx5-wetypex-account sync-now
 
 `requested: true` 表示原版输入核心接受了请求；下载与跨设备结果请在关联设备上确认。
 
+后台轮询每次成功读取设备组后，会将功能开关和常用语版本交给正在运行的原版核心；核心尚未启动或忙碌时，后续轮询会重试。`state/sync-runtime.json` 的 `core_sync_requested` 记录最近一次成功轮询的本地交接确认，常用语上传与下载由原版核心异步执行。
+
+`core_sync_error` 记录最近一次交接失败的原因。升级后若提示“同步组件版本不匹配”，重启 Fcitx5 以加载新的适配层；原版核心版本可保持不变。
+
 `state/sync-runtime.json` 中的 `remote_version`、`local_kind` 和 `local_digest` 只描述剪贴板状态。原版核心的 `state/user/persistent_data`、`state/user/network` 与 `state/userDict` 在重启后保留，排查普通连接故障时请保持这些目录原样。
 
 ### 跨设备剪贴板没有同步
@@ -165,11 +208,11 @@ wl-copy --version
 
 ### 语音没有识别结果
 
-1. 确认单机模式关闭，语音识别需要联网；首次使用会初始化设备身份。
+1. 先核对“语音输入 → 识别方式”：原版在线识别需关闭单机模式并联网，首次使用会初始化设备身份；本地离线识别可在单机模式使用，通过 `fcitx5-wetypex-voice model status` 检查模型是否就绪，缺失时在设置中下载或修复。
 2. 按[流式语音输入](voice-input.md#诊断)中的命令单独录制几秒，确认默认输入设备有声音。
 3. 运行 `fcitx5-wetypex-voice status`，检查 `capture_backend`、`native_ready`、`vad`、`state` 和 `timings`。
-4. 查看 `~/.local/share/fcitx5-wetypex/state/voice/capture.log`（录音错误）和 `backend.log`（原版宿主错误）。
-5. 宿主运行时 `vad` 仍为 `false`，或日志报告 VAD 文件缺失时，先运行 `fcitx5-wetypex-voice shutdown`，再运行 `fcitx5-wetypex-setup --repair-voice-resources --download --accept-upstream-license` 恢复模型。离线修复与说明见[修复语音资源](voice-input.md#修复语音资源)。
+4. 查看 `~/.local/share/fcitx5-wetypex/state/voice/capture.log`（录音错误）；原版在线识别的宿主日志为 `backend.log`，本地离线解码器日志为 `local-backend.log`。
+5. 原版在线识别的宿主运行时 `vad` 仍为 `false`，或日志报告 VAD 文件缺失时，先运行 `fcitx5-wetypex-voice shutdown`，再运行 `fcitx5-wetypex-setup --repair-voice-resources --download --accept-upstream-license` 恢复资源。本地离线模式的 `vad: false` 属于正常状态。VAD 资源的本地导入与说明见[修复语音资源](voice-input.md#修复语音资源)。
 
 Ubuntu 22.04 的 `pw-record` 0.3.48 不支持 `--raw` 和 `--properties`；WeTypeX 会检测实际选项，自动改用 `parec` 或 FFmpeg 的 PulseAudio 输入。
 

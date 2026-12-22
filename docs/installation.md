@@ -114,6 +114,21 @@ outputs = { nixpkgs, wetypex, ... }: {
 };
 ```
 
+也可通过默认 overlay 使用 `pkgs.fcitx5-wetypex`，让包直接跟随当前系统的 Nixpkgs 和其他 overlays：
+
+```nix
+{ pkgs, ... }: {
+  nixpkgs.overlays = [ wetypex.overlays.default ];
+  i18n.inputMethod = {
+    enable = true;
+    type = "fcitx5";
+    fcitx5.addons = [ pkgs.fcitx5-wetypex ];
+  };
+}
+```
+
+将这段模块放入上例的 `modules`，其中 `wetypex` 来自 flake 的 `outputs` 参数。包的 `.override` 参数同样可用于 overlay 提供的包。
+
 ### 构建参数
 
 Nix 包支持通过 `.override` 调整以下参数：
@@ -161,7 +176,7 @@ cmake --build build --parallel
 sudo cmake --install build
 ```
 
-构建要求 CMake 3.16+、Clang、C++17 编译器、Python 3.8+ 以及 Fcitx5、LibIME、Qt 5.12+ 或 Qt6、json-c、Boost、OpenSSL、Wayland 客户端库等开发包；Fcitx5 插件在新版 Fcitx SDK 下以 C++20 编译。ARM64 的私有 libc++ 需要 CMake 3.20+ 和 Clang 16+。
+构建要求 CMake 3.16+、Clang、C++17 编译器、Python 3.8+、Rust 1.73+（只用于构建原生离线解码器，无 Cargo 依赖）以及 Fcitx5、LibIME、Qt 5.12+ 或 Qt6、json-c、Boost、OpenSSL、Wayland 客户端库等开发包；Fcitx5 插件在新版 Fcitx SDK 下以 C++20 编译。ARM64 的私有 libc++ 需要 CMake 3.20+ 和 Clang 16+。本地语音繁体输出需安装运行时工具 `opencc`。
 
 常用 CMake 选项：
 

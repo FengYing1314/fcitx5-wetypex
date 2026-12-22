@@ -31,6 +31,9 @@ enum class CandidateLabelStyle { WeType, Fcitx };
 FCITX_CONFIG_ENUM_NAME(CandidateLabelStyle, "微信风格", "Fcitx 默认")
 enum class PreeditPosition { Client, Candidate };
 FCITX_CONFIG_ENUM_NAME(PreeditPosition, "输入框内", "候选框内")
+enum class VoiceProviderMode { Original, Local };
+FCITX_CONFIG_ENUM_NAME(VoiceProviderMode, "原版在线", "本地离线");
+
 enum class VoicePunctuationMode { Smart, Full, NoPeriod, Spaces };
 FCITX_CONFIG_ENUM_NAME(VoicePunctuationMode, "智能标点", "添加完整标点",
                        "句末不加句号", "空格替换标点")
@@ -66,6 +69,8 @@ FCITX_CONFIGURATION(
                                   "输入中文时将 /? 替换为 、", true};
     Option<bool> symbolAutoChange{this, "SymbolAutoChange", "符号自动转换",
                                   true};
+    Option<bool> decimalBeforeSpace{this, "DecimalBeforeSpace",
+                                    "数字后的句号遇空格转为小数点", false};
     Option<bool> symbolAutoPair{this, "SymbolAutoPair", "符号自动补全", true};
     Option<DefaultLanguage> defaultLanguage{
         this, "DefaultLanguage", "默认输入语言", DefaultLanguage::Chinese};
@@ -89,10 +94,13 @@ FCITX_CONFIGURATION(
     Option<bool> fuzzyUnIong{this, "FuzzyUnIong", "模糊拼音 un/iong", false};
     Option<bool> fuzzyAnAi{this, "FuzzyAnAi", "模糊拼音 an/ai", false};
     Option<bool> fuzzyEngOng{this, "FuzzyEngOng", "模糊拼音 eng/ong", false};
+    Option<bool> cloudCandidates{this, "CloudCandidates", "输入时云候选", true};
     Option<bool> standalone{this, "Standalone", "单机模式", false};)
 
 FCITX_CONFIGURATION(
-    VoiceConfig, Option<bool> launchShortcut{this, "LaunchShortcut",
+    VoiceConfig, Option<VoiceProviderMode> provider{this, "Provider", "识别方式", VoiceProviderMode::Original};
+    Option<std::string> localModel{this, "LocalModel", "本地语音模型", "wetype"};
+    Option<bool> launchShortcut{this, "LaunchShortcut",
                                              "启动语音输入快捷键", true};
     KeyListOption launchKey{
         this,
@@ -114,7 +122,8 @@ FCITX_CONFIGURATION(
                                              VoicePunctuationMode::Smart};
     Option<bool> smartPolish{this, "SmartPolish", "语音智能整理", true};
     Option<bool> copyToClipboard{this, "CopyToClipboard",
-                                 "识别后复制到剪贴板", true};)
+                                 "识别后复制到剪贴板", true};
+    Option<bool> showPanel{this, "ShowPanel", "显示语音状态面板", true};)
 
 FCITX_CONFIGURATION(PhraseClipboardConfig,
                     Option<bool> clipboard{this, "Clipboard",
@@ -189,6 +198,8 @@ FCITX_CONFIGURATION(
         KeyListConstrain({KeyConstrainFlag::AllowModifierLess})};
     Option<bool> pageMinusEqual{this, "PageMinusEqual", "减号等号翻页", true};
     Option<bool> pageBrackets{this, "PageBrackets", "左右中括号翻页", true};
+    Option<bool> candidateEdgeCharacter{this, "CandidateEdgeCharacter",
+                                        "左右中括号以词定字", false};
     Option<bool> pageCommaPeriod{this, "PageCommaPeriod", "逗号句号翻页",
                                  false};
     Option<bool> pageShiftTab{this, "PageShiftTab", "Shift+Tab / Tab 翻页",

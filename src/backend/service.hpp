@@ -2,6 +2,8 @@
 // thread.
 #include "../common/wechat_emoticons.hpp"
 #include "control.hpp"
+#include <cstddef>
+#include <optional>
 #include <thread>
 static const wetype::WeChatEmoticons &service_emoticons() {
   static const wetype::WeChatEmoticons data(
@@ -11,19 +13,30 @@ static const wetype::WeChatEmoticons &service_emoticons() {
       "wechat-emoticons.json");
   return data;
 }
+// macOS 2.2.3.657 / Windows 2.1.3.18: the 40-byte aggregate is passed by
+// value, and is embedded at session config +0xf8 by mac-capi-v1.
+struct GroupSyncInfo {
+  bool unknown, debug;
+  unsigned char padding[6];
+  uint64_t groupId, functions, phraseVersion, dictionaryVersion;
+};
+static_assert(sizeof(GroupSyncInfo) == 40);
+static GroupSyncInfo current_group_sync{true, false, {}, 0, 0, 0, 0};
+static_assert(offsetof(GroupSyncInfo, groupId) == 8);
+static_assert(offsetof(GroupSyncInfo, dictionaryVersion) == 32);
+static uint64_t create_service_session(unsigned char (&config)[2048]) {
+  // A session also updates the core's global sync state. Reuse the latest
+  // notification, including a known group with every switch turned off.
+  memcpy(config + 0xf8, &current_group_sync, sizeof(current_group_sync));
+  return ((uint64_t (*)(void *))syms.at("_wxime_create_session"))(config);
+}
 static void configure_group_sync(uint64_t groupId, uint64_t functions,
                                  uint64_t phraseVersion,
                                  uint64_t dictionaryVersion) {
-  // macOS 2.2.3.657 / Windows 2.1.3.18: the 40-byte aggregate is passed by
-  // value.
-  struct GroupSyncInfo {
-    bool unknown, debug;
-    unsigned char padding[6];
-    uint64_t groupId, functions, phraseVersion, dictionaryVersion;
-  } info{
+  current_group_sync = {
       false, false, {}, groupId, functions, phraseVersion, dictionaryVersion};
-  static_assert(sizeof(GroupSyncInfo) == 40);
-  ((void (*)(GroupSyncInfo))syms.at("_wxime_group_sync_info_changed"))(info);
+  ((void (*)(GroupSyncInfo))syms.at("_wxime_group_sync_info_changed"))(
+      current_group_sync);
 }
 // Verified against +[WXIMEUtil addHotWord:value:] and removeHotWord:.
 // The 80-byte aggregate is passed BY VALUE, including in the enumerator
@@ -77,6 +90,7 @@ struct ServiceCandidate {
 };
 struct ServiceSession {
   uint64_t engine = 0, revision = 0;
+  std::optional<uint32_t> nativeCandidateVersion;
   uint64_t sequence = 0, epoch = 0, update = 0, sentUpdate = 0;
   ServiceTransport *transport = nullptr;
   const std::thread::id serviceThread = std::this_thread::get_id();
@@ -85,11 +99,13 @@ struct ServiceSession {
   std::string preedit, selected;
   size_t cursor = 0;
   std::string pendingRaw, displayPreedit;
+  size_t pendingSelectedSize = 0, pendingCursor = 0;
   size_t displayCursor = 0;
   std::vector<size_t> cursorStops;
   unsigned pending = 0;
   bool vMode = false, preserveCommitSpacing = false;
   bool wechatEmoji = false;
+  bool extendedCandidates = false;
   std::mutex mutex;
   std::vector<ServiceCandidate> candidates;
   struct PublishedCandidates {
@@ -99,13 +115,41 @@ struct ServiceSession {
   std::deque<PublishedCandidates> published;
   std::vector<std::string> commits;
 };
+static void clear_pending_input(ServiceSession &s) {
+  s.pendingRaw.clear();
+  s.pendingSelectedSize = 0;
+  s.pendingCursor = 0;
+  s.displayPreedit.clear();
+  s.displayCursor = 0;
+  s.cursorStops.clear();
+}
+// The caller holds the session mutex. Reset the native and published
+// candidate identities together so late results cannot revive an old list.
+static void clear_service_candidates(ServiceSession &s) {
+  s.nativeCandidateVersion.reset();
+  s.published.clear();
+  if (!s.candidates.empty()) {
+    s.candidates.clear();
+    ++s.revision;
+  }
+}
+static void clear_service_composition(ServiceSession &s) {
+  s.pending = 0;
+  s.preedit.clear();
+  s.selected.clear();
+  s.cursor = 0;
+  clear_pending_input(s);
+  clear_service_candidates(s);
+}
 // Caller holds the session mutex. Retain the exact candidate IDs sent to the
 // client so a cloud refresh cannot change the meaning of a displayed rank.
 static void publish_service_candidates(ServiceSession &s) {
-  if (s.published.empty() || s.published.back().revision != s.revision)
-    s.published.push_back({s.revision, s.candidates});
-  else
-    s.published.back().candidates = s.candidates;
+  // A page fetch reads the same immutable revision. Reuse its IDs instead
+  // of copying up to 512 candidates again for every window.
+  if (s.candidates.empty() ||
+      (!s.published.empty() && s.published.back().revision == s.revision))
+    return;
+  s.published.push_back({s.revision, s.candidates});
   while (s.published.size() > 4)
     s.published.pop_front();
 }
@@ -125,24 +169,36 @@ static void append_utf8_stops(std::vector<size_t> &stops,
     stops.push_back(begin + offset);
   }
 }
-static void configure_cloud_session(unsigned char *config) {
+static void configure_cloud_session(unsigned char *config, bool cloudCandidates) {
   // Windows 2.1.3.18 desktop defaults recovered from wetype_server.exe's
   // SessionConfigRW fallback object and its field serializer.  In particular,
   // the desktop enables cloud candidates while typing, but keeps the mobile-
   // style post-commit "most likely" list disabled.
-  config[0x41] = 1;                 // cloud.enable_cloud_search_by_input
+  config[0x41] = cloudCandidates;   // cloud.enable_cloud_search_by_input
   *(uint32_t *)(config + 0x50) = 3; // cloud.process_input.return_cnt
   *(uint32_t *)(config + 0x54) = 1; // cloud.process_input.predict_next_n
 }
+constexpr size_t kLegacyCandidateLimit = 50;
+constexpr size_t kExtendedCandidateLimit = 512;
+constexpr size_t kExtendedCandidateBytes = 1024 * 1024;
+
 static void read_service_candidates(void *iterator,
                                     std::vector<ServiceCandidate> &output,
-                                    bool wechat, bool calendarFirst) {
+                                    bool wechat, bool calendarFirst,
+                                    bool extendedCandidates) {
   // A service process keeps one original runtime for its entire lifetime.
   // Resolve this hot C API once rather than looking up its symbol per rank.
   static const auto next =
       reinterpret_cast<bool (*)(void *, void *)>(syms.at("_wxime_candidate_next"));
   output.clear();
-  for (unsigned rank = 0; iterator && rank < 50 && output.size() < 50; rank++) {
+  const auto limit = extendedCandidates ? kExtendedCandidateLimit
+                                        : kLegacyCandidateLimit;
+  size_t bytes = 0;
+  auto hasRoom = [&](size_t size) {
+    return !extendedCandidates || size <= kExtendedCandidateBytes - bytes;
+  };
+  for (size_t rank = 0; iterator && rank < limit && output.size() < limit;
+       ++rank) {
     alignas(16) unsigned char c[512]{};
     if (!next(iterator, c))
       break;
@@ -157,7 +213,8 @@ static void read_service_candidates(void *iterator,
       _exit(89);
     ServiceCandidate candidate;
     candidate.text.assign(text, len);
-    if (service_emoticons().hidden(candidate.text, wechat))
+    if ((extendedCandidates && candidate.text.empty()) ||
+        service_emoticons().hidden(candidate.text, wechat))
       continue;
     candidate.engineText = candidate.text;
     if (wechat)
@@ -173,6 +230,8 @@ static void read_service_candidates(void *iterator,
     candidate.cloud = marker == 0xfffd && origin == 11000;
     if (id && n)
       candidate.id.assign(id, id + n);
+    const auto candidateBytes = candidate.text.size() +
+                                candidate.engineText.size() + candidate.id.size();
     // Calendar candidates carry their display formats as linked C API info
     // nodes, not in the base word (which remains "日期" or "时间").
     // NewAndCopyCandidateInfoToCStruct: type +0, next +8; TimeFormat (9)
@@ -186,17 +245,22 @@ static void read_service_candidates(void *iterator,
       uint32_t type = 0, length = 0;
       const char *value = nullptr;
       memcpy(&type, node, sizeof(type));
-      if (type == 9 && output.size() < (calendarFirst ? 50U : 49U)) {
+      if (type == 9 && output.size() < (calendarFirst ? limit : limit - 1)) {
         memcpy(&value, node + 16, sizeof(value));
         memcpy(&length, node + 24, sizeof(length));
         if (length > 65536 || (!value && length))
           _exit(89);
         if (length) {
+          const auto formatBytes = size_t(length) * 2 + candidate.id.size();
+          if (!hasRoom(formatBytes))
+            break;
           auto formatted = candidate;
           formatted.calendarFormat = true;
           formatted.text.assign(value, length);
           formatted.engineText = formatted.text;
           output.push_back(std::move(formatted));
+          if (extendedCandidates)
+            bytes += formatBytes;
           expanded = true;
         }
       }
@@ -206,8 +270,13 @@ static void read_service_candidates(void *iterator,
       // Keep the original format group together. Ordinary typing promotes
       // one lexical candidate after the complete iterator has been read.
       std::rotate(output.begin(), output.begin() + formatBegin, output.end());
-    } else
+    } else {
+      if (!hasRoom(candidateBytes))
+        break;
       output.push_back(std::move(candidate));
+      if (extendedCandidates)
+        bytes += candidateBytes;
+    }
   }
   if (!calendarFirst) {
     const auto word = std::find_if(output.begin(), output.end(),
@@ -217,6 +286,39 @@ static void read_service_candidates(void *iterator,
     if (word != output.end() && word != output.begin())
       std::rotate(output.begin(), word, word + 1);
   }
+}
+// mac-capi-v1 transfers ownership of the primary iterator in both events.
+// Only CandidateUpdated also supplies a second, independently owned iterator.
+struct CandidateIteratorDeleter {
+  void operator()(void *iterator) const {
+    static const auto destroy = reinterpret_cast<void (*)(void *)>(
+        syms.at("_wxime_delete_candidate_iterator"));
+    destroy(iterator);
+  }
+};
+using CandidateIterator = std::unique_ptr<void, CandidateIteratorDeleter>;
+
+static bool receive_candidates(ServiceSession &s, const void *payload,
+                               bool cloudResult) {
+  const auto *bytes = static_cast<const unsigned char *>(payload);
+  void *primary = nullptr, *secondary = nullptr;
+  uint32_t version;
+  memcpy(&primary, bytes, sizeof(primary));
+  if (!cloudResult)
+    memcpy(&secondary, bytes + 16, sizeof(secondary));
+  memcpy(&version, bytes + 24, sizeof(version));
+  CandidateIterator extra(secondary != primary ? secondary : nullptr);
+  CandidateIterator iterator(primary);
+  // A merged cloud result carries the local spelling's version. The IPC
+  // revision, in contrast, advances for every replacement of that list.
+  if (cloudResult && s.nativeCandidateVersion != version)
+    return false;
+  if (!cloudResult)
+    s.nativeCandidateVersion = version;
+  read_service_candidates(iterator.get(), s.candidates, s.wechatEmoji, s.vMode,
+                          s.extendedCandidates);
+  ++s.revision;
+  return true;
 }
 static void service_listener(uint64_t, int32_t *types, void **payloads,
                              uint32_t count, void *opaque) {
@@ -229,28 +331,8 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
     // An empty PendingInput list is represented by a null head pointer.
     if (!payloads[i] && types[i] != 5)
       continue;
-    if (types[i] == 0) {
-      changed = true;
-      // CCallbackHolder::ParseEvent: iterator +0, kind +8,
-      // cloud iterator +16, version +24 (macOS 2.2.3.657).
-      auto it = *(void **)payloads[i];
-      auto cloud = *((void **)payloads[i] + 2);
-      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode);
-      ++s.revision;
-      if (it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
-      if (cloud && cloud != it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(cloud);
-    } else if (types[i] == 6) {
-      changed = true;
-      // _wxime_cloud_result_event: iterator +0, kind +8, version +24.
-      // The iterator is the engine's fully merged list; cloud entries are
-      // identified by their struct marker in read_service_candidates.
-      auto it = *(void **)payloads[i];
-      read_service_candidates(it, s.candidates, s.wechatEmoji, s.vMode);
-      ++s.revision;
-      if (it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
+    if (types[i] == 0 || types[i] == 6) {
+      changed |= receive_candidates(s, payloads[i], types[i] == 6);
     } else if (types[i] == 2) {
       const char *text = *(const char **)payloads[i];
       uint32_t n = *(uint32_t *)((char *)payloads[i] + 8);
@@ -269,7 +351,7 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
       unsigned pending = 0;
       std::string raw, display;
       std::vector<size_t> stops{0};
-      size_t displayCursor = 0;
+      size_t selectedSize = 0, rawCursor = 0, displayCursor = 0;
       bool hasCursor = false;
       while (node && pending < 4096) {
         ++pending;
@@ -286,8 +368,11 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
           // PendingInputSelectedText (type 0) contributes a stop for each
           // selected character. ExactlyMatched text is divided by explicit
           // Separator nodes instead.
-          if (type == 0)
+          if (type == 0) {
+            if (begin == selectedSize)
+              selectedSize = raw.size();
             append_utf8_stops(stops, value, begin);
+          }
         } else if (type == 2 || type == 4 || type == 5) {
           // Deletion/replacement/exchange records retain the user's original
           // byte at +24 for display; their synthetic correction is not shown.
@@ -303,6 +388,7 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
           if (*(unsigned char *)((char *)node + 24) == '\'')
             raw.push_back('\'');
         } else if (type == 7) {
+          rawCursor = raw.size();
           displayCursor = display.size();
           hasCursor = true;
         }
@@ -312,6 +398,8 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
         _exit(89);
       s.pending = pending;
       s.pendingRaw = std::move(raw);
+      s.pendingSelectedSize = selectedSize;
+      s.pendingCursor = hasCursor ? rawCursor : s.pendingRaw.size();
       s.displayPreedit = std::move(display);
       s.displayCursor = hasCursor ? displayCursor : s.displayPreedit.size();
       s.cursorStops = std::move(stops);
@@ -323,6 +411,20 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
     if (s.transport && std::this_thread::get_id() != s.serviceThread)
       s.transport->notify();
   }
+}
+static void service_drop_last(ServiceSession &s, bool selectedPinyin) {
+  ((bool (*)(uint64_t, uint8_t, const void *, uint32_t))syms.at(
+      "_wxime_drop_last"))(s.engine, 1, nullptr, 0);
+  if (!selectedPinyin)
+    return;
+  // The first native deletion after a partial choice can undo that choice
+  // and restore its spelling. The pending-input list owns both parts now.
+  std::lock_guard<std::mutex> lock(s.mutex);
+  const auto selected = std::min(s.pendingSelectedSize, s.pendingRaw.size());
+  s.selected = s.pendingRaw.substr(0, selected);
+  s.preedit = s.pendingRaw.substr(selected);
+  s.cursor =
+      std::clamp(s.pendingCursor, selected, s.pendingRaw.size()) - selected;
 }
 static bool service_select(ServiceSession &s, unsigned rank,
                            int64_t expected = -1) {
@@ -364,10 +466,7 @@ static bool service_select(ServiceSession &s, unsigned rank,
       s.preedit.clear();
       s.selected.clear();
       s.cursor = 0;
-      s.pendingRaw.clear();
-      s.displayPreedit.clear();
-      s.displayCursor = 0;
-      s.cursorStops.clear();
+      clear_pending_input(s);
     }
   }
   if (finishVMode) {
@@ -378,22 +477,14 @@ static bool service_select(ServiceSession &s, unsigned rank,
     ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
     std::lock_guard<std::mutex> lock(s.mutex);
     s.vMode = false;
-    s.pending = 0;
-    s.preedit.clear();
-    s.selected.clear();
-    s.cursor = 0;
-    s.pendingRaw.clear();
-    s.displayPreedit.clear();
-    s.displayCursor = 0;
-    s.cursorStops.clear();
-    s.candidates.clear();
-    ++s.revision;
+    clear_service_composition(s);
   }
   return true;
 }
 // Caller holds the session mutex; normal replies and callback updates share
 // the same snapshot and candidate IDs. Commits are drained exactly once.
-static void service_snapshot(ServiceSession &s, json_object *response) {
+static void service_snapshot(ServiceSession &s, json_object *response,
+                             size_t candidateOffset = 0) {
   // Wubi can commit the previous four-code word while keeping the fifth key
   // as a new composition. The native PendingInput event owns that remaining
   // spelling; the locally accumulated keys still include the committed code.
@@ -408,17 +499,10 @@ static void service_snapshot(ServiceSession &s, json_object *response) {
     s.preedit.clear();
     s.selected.clear();
     s.cursor = 0;
-    s.pendingRaw.clear();
-    s.displayPreedit.clear();
-    s.displayCursor = 0;
-    s.cursorStops.clear();
+    clear_pending_input(s);
   }
-  if (!s.vMode && s.preedit.empty() && s.selected.empty() &&
-      !s.predicting && !s.candidates.empty()) {
-    s.candidates.clear();
-    s.published.clear();
-    ++s.revision;
-  }
+  if (!s.vMode && s.preedit.empty() && s.selected.empty() && !s.predicting)
+    clear_service_candidates(s);
   publish_service_candidates(s);
   wire::put(response, "revision", int64_t(s.revision));
   wire::put(response, "preedit", s.selected + s.preedit);
@@ -433,15 +517,32 @@ static void service_snapshot(ServiceSession &s, json_object *response) {
       json_object_array_add(stops, json_object_new_int64(stop));
     json_object_object_add(response, "cursor_stops", stops);
   }
+  // The native iterator belongs to the callback. Retain its snapshot, but
+  // send only a small window over the wire; a batch is not the end of input.
+  candidateOffset = s.extendedCandidates
+                        ? std::min(candidateOffset, s.candidates.size()) : 0;
   auto *array = json_object_new_array();
-  for (auto &c : s.candidates)
-    json_object_array_add(
-        array, json_object_new_string_len(c.text.data(), c.text.size()));
+  auto *cloud = json_object_new_array();
+  size_t next = candidateOffset;
+  size_t bytes = 0;
+  while (next < s.candidates.size() &&
+         next - candidateOffset < kLegacyCandidateLimit) {
+    const auto &candidate = s.candidates[next];
+    if (s.extendedCandidates && next != candidateOffset &&
+        bytes + candidate.text.size() > 65536)
+      break;
+    bytes += candidate.text.size();
+    json_object_array_add(array, json_object_new_string_len(
+        candidate.text.data(), candidate.text.size()));
+    json_object_array_add(cloud, json_object_new_boolean(candidate.cloud));
+    ++next;
+  }
   json_object_object_add(response, "candidates", array);
-  array = json_object_new_array();
-  for (auto &c : s.candidates)
-    json_object_array_add(array, json_object_new_boolean(c.cloud));
-  json_object_object_add(response, "cloud", array);
+  json_object_object_add(response, "cloud", cloud);
+  if (s.extendedCandidates) {
+    wire::put(response, "candidate_offset", int64_t(candidateOffset));
+    wire::put(response, "candidate_total", int64_t(s.candidates.size()));
+  }
   array = json_object_new_array();
   // A native operation may emit a selected word and its punctuation
   // separately. They form one insertion: some Wayland clients only retain
@@ -464,8 +565,8 @@ static void service_snapshot(ServiceSession &s, json_object *response) {
 }
 static void service_loop() {
   // Prime the original engine and QEMU's translation cache while the backend
-  // starts. Use the original warm-up API in an isolated, offline session;
-  // real sessions keep their original input, settings and candidate order.
+  // starts. The warm-up session does not enable cloud candidates; real
+  // sessions keep their original input, settings and candidate order.
   const auto warmup = syms.find("_wxime_warm_up_session");
   if (getenv("WETYPE_QEMU_WRAPPED") && warmup != syms.end()) {
     ServiceSession warm;
@@ -473,7 +574,7 @@ static void service_loop() {
     config[1] = 1;
     for (unsigned offset : {0x8u, 0x9u, 0xau, 0xbu, 0xcu})
       config[offset] = 1;
-    warm.engine = ((uint64_t (*)(void *))syms.at("_wxime_create_session"))(config);
+    warm.engine = create_service_session(config);
     if (warm.engine) {
       ((void (*)(uint64_t, decltype(&service_listener), void *))syms.at(
           "_wxime_add_session_listener"))(warm.engine, service_listener, &warm);
@@ -537,14 +638,19 @@ static void service_loop() {
     } else if (op == "group_sync") {
       const auto group = wire::number(request.get(), "group_id");
       const auto functions = wire::number(request.get(), "func_switch");
-      if (!getenv("WETYPE_NETWORK_LIVE") || group <= 0 || functions < 0) {
+      const auto hotwordVersion = wire::number(request.get(), "hotword_version");
+      if (!getenv("WETYPE_NETWORK_LIVE") || group < 0 || functions < 0 ||
+          hotwordVersion < 0 || (!group && (functions || hotwordVersion))) {
         wire::put(response.get(), "error",
                   std::string("network disabled or invalid device group"));
       } else {
-        configure_group_sync(group, functions, 0, 0);
+        configure_group_sync(group, functions, hotwordVersion, 0);
         // The native core schedules synchronization asynchronously. This
         // acknowledges the request, not a completed dictionary download.
         wire::boolean(response.get(), "requested", true);
+        wire::put(response.get(), "group_id", group);
+        wire::put(response.get(), "func_switch", functions);
+        wire::put(response.get(), "hotword_version", hotwordVersion);
       }
     } else if (op == "hotword_list" || op == "hotword_set") {
       // Local words load asynchronously. An early empty list must never be
@@ -627,7 +733,8 @@ static void service_loop() {
         alignas(16) unsigned char config[2048]{};
         config[1] = 1;
         if (getenv("WETYPE_NETWORK_LIVE"))
-          configure_cloud_session(config);
+          configure_cloud_session(
+              config, wire::number(request.get(), "cloud_candidates", 1));
         uint32_t keyboard =
             wire::number(request.get(), "keyboard", 0) == 5 ? 5 : 0;
         memcpy(config + 4, &keyboard, sizeof(keyboard));
@@ -693,8 +800,7 @@ static void service_loop() {
         *(uint32_t *)(config + 0xb8) =
             wire::number(request.get(), "traditional", 0) ? 1 : 0;
         state->keyboard = keyboard;
-        state->engine =
-            ((uint64_t (*)(void *))syms.at("_wxime_create_session"))(config);
+        state->engine = create_service_session(config);
         if (!state->engine)
           _exit(91);
         ((void (*)(uint64_t, decltype(&service_listener), void *))syms.at(
@@ -706,6 +812,10 @@ static void service_loop() {
       s.sequence = seq;
       s.epoch = epoch;
       s.predicting = op == "predict";
+      {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.extendedCandidates = wire::number(request.get(), "extended_candidates", 0);
+      }
       if (op == "select" && wire::number(request.get(), "revision", -1) < 0 &&
           wire::number(request.get(), "index") == 0) {
         std::lock_guard<std::mutex> lock(s.mutex);
@@ -759,15 +869,8 @@ static void service_loop() {
             "_wxime_session_set_bool_option"))(s.engine, 0x11, enabled);
         if (!enabled)
           ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
-        s.pending = 0;
-        s.preedit.clear();
-        s.selected.clear();
-        s.cursor = 0;
-        s.pendingRaw.clear();
-        s.displayPreedit.clear();
-        s.displayCursor = 0;
-        s.cursorStops.clear();
-        s.candidates.clear();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        clear_service_composition(s);
       } else if (op == "key") {
         auto key = wire::str(request.get(), "key");
         if (key.size() != 1 || (unsigned char)key[0] < 32 ||
@@ -805,15 +908,7 @@ static void service_loop() {
           ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
           std::lock_guard<std::mutex> lock(s.mutex);
           s.commits.push_back(raw);
-          s.preedit.clear();
-          s.selected.clear();
-          s.cursor = 0;
-          s.pendingRaw.clear();
-          s.displayPreedit.clear();
-          s.displayCursor = 0;
-          s.cursorStops.clear();
-          s.pending = 0;
-          s.candidates.clear();
+          clear_service_composition(s);
         }
         if (pairCursor >= 0 && !mapped.empty()) {
           cursorCommit = mapped;
@@ -829,11 +924,14 @@ static void service_loop() {
                          : key));
         }
       } else if (op == "backspace") {
-        if (s.cursor && !s.preedit.empty()) {
-          s.cursor = std::min(s.cursor, s.preedit.size());
+        const bool selectedPinyin =
+            !s.selected.empty() && !s.keyboard && !s.vMode;
+        s.cursor = std::min(s.cursor, s.preedit.size());
+        if (selectedPinyin)
+          service_drop_last(s, true);
+        else if (s.cursor) {
           s.preedit.erase(--s.cursor, 1);
-          ((void (*)(uint64_t, uint8_t, const void *, uint32_t))syms.at(
-              "_wxime_drop_last"))(s.engine, 1, nullptr, 0);
+          service_drop_last(s, false);
         }
       } else if (op == "move") {
         auto position = wire::number(request.get(), "cursor", -1);
@@ -849,15 +947,18 @@ static void service_loop() {
       } else if (op == "delete") {
         s.cursor = std::min(s.cursor, s.preedit.size());
         if (s.cursor < s.preedit.size()) {
+          const bool selectedPinyin =
+              !s.selected.empty() && !s.keyboard && !s.vMode;
           ((void (*)(uint64_t, uint32_t))syms.at(
               "_wxime_reset_internal_cursor"))(
               s.engine, uint32_t(s.preedit.size() - s.cursor - 1));
-          ((void (*)(uint64_t, uint8_t, const void *, uint32_t))syms.at(
-              "_wxime_drop_last"))(s.engine, 1, nullptr, 0);
-          s.preedit.erase(s.cursor, 1);
-          ((void (*)(uint64_t, uint32_t))syms.at(
-              "_wxime_reset_internal_cursor"))(
-              s.engine, uint32_t(s.preedit.size() - s.cursor));
+          service_drop_last(s, selectedPinyin);
+          if (!selectedPinyin) {
+            s.preedit.erase(s.cursor, 1);
+            ((void (*)(uint64_t, uint32_t))syms.at(
+                "_wxime_reset_internal_cursor"))(
+                s.engine, uint32_t(s.preedit.size() - s.cursor));
+          }
         }
       } else if (op == "select") {
         auto expected = wire::number(request.get(), "revision", -1);
@@ -867,24 +968,21 @@ static void service_loop() {
         auto raw = s.selected + s.preedit;
         ((void (*)(uint64_t))syms.at("_wxime_reset_session"))(s.engine);
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.pending = 0;
         s.preserveCommitSpacing = op == "raw" && s.vMode;
         s.vMode = false;
-        s.preedit.clear();
-        s.selected.clear();
-        s.cursor = 0;
-        s.pendingRaw.clear();
-        s.displayPreedit.clear();
-        s.displayCursor = 0;
-        s.cursorStops.clear();
-        s.candidates.clear();
+        clear_service_composition(s);
         if (op == "raw" && !raw.empty())
           s.commits.push_back(raw);
       } else if (op != "open" && op != "poll")
         wire::put(response.get(), "error", std::string("unknown operation"));
       {
         std::lock_guard<std::mutex> lock(s.mutex);
-        service_snapshot(s, response.get());
+        const auto offset = op == "poll" &&
+                                    wire::number(request.get(), "revision", -1) ==
+                                        int64_t(s.revision)
+                                ? std::max<int64_t>(0, wire::number(request.get(), "index"))
+                                : 0;
+        service_snapshot(s, response.get(), size_t(offset));
         if (!cursorCommit.empty()) {
           wire::put(response.get(), "cursor_commit", cursorCommit);
           wire::put(response.get(), "cursor_commit_position",

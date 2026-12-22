@@ -1,4 +1,6 @@
 #pragma once
+#include <charconv>
+
 // C ABI verified against the pinned voice_engine_c_api.cpp wrappers. The
 // original engine owns Opus, VAD, request sequencing, retries and smoothing.
 namespace native_voice {
@@ -77,6 +79,15 @@ static int nibble(char c) {
          : c >= 'a' && c <= 'f' ? c - 'a' + 10
                                 : -1;
 }
+static bool startSessionTakesRecap(std::string_view version) {
+  const auto open = version.rfind('(');
+  if (open == std::string_view::npos || version.back() != ')')
+    return false;
+  unsigned build = 0;
+  const auto end = version.data() + version.size() - 1;
+  const auto result = std::from_chars(version.data() + open + 1, end, build);
+  return result.ec == std::errc{} && result.ptr == end && build >= 689;
+}
 static void run() {
   output = fdopen(dup(STDOUT_FILENO), "w");
   if (!output || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -86,7 +97,7 @@ static void run() {
         "_voice_engine_set_callbacks", "_voice_engine_start_session",
         "_voice_engine_feed_pcm_data", "_voice_engine_stop_recording",
         "_voice_engine_stop_immediately", "_voice_engine_reset",
-        "_voice_engine_init_vad"})
+        "_voice_engine_init_vad", "_voice_engine_set_phase_a_timeout"})
     if (!syms.count(name)) {
       fputs("Original native voice interface is unavailable.\n", stderr);
       _exit(78);
@@ -109,6 +120,7 @@ static void run() {
   auto ready = event("ready");
   wire::boolean(ready.get(), "vad", vadReady);
   emit(std::move(ready));
+  const bool takesRecap = startSessionTakesRecap(upstream_app_version);
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.size() > 131072)
@@ -127,10 +139,21 @@ static void run() {
           engine, 1500);
       const bool polish = wire::number(request.get(), "polish", 1);
       const auto uin = std::to_string(business_init_uin.load());
-      ((void (*)(void *, bool, const char *, bool, bool, bool))syms.at(
-          "_voice_engine_start_session"))(
-          engine, wire::number(request.get(), "traditional", 0), uin.c_str(),
-          polish, polish, polish);
+      const bool traditional = wire::number(request.get(), "traditional", 0);
+      const auto startSession = syms.at("_voice_engine_start_session");
+      if (takesRecap) {
+        // Build 689 and newer add needRecap for the desktop's Smart Summary
+        // session policy. Ordinary transcription passes false.
+        using StartSession = void (*)(void *, bool, const char *, bool, bool,
+                                      bool, bool);
+        reinterpret_cast<StartSession>(startSession)(
+            engine, traditional, uin.c_str(), polish, polish, polish, false);
+      } else {
+        using StartSession = void (*)(void *, bool, const char *, bool, bool,
+                                      bool);
+        reinterpret_cast<StartSession>(startSession)(
+            engine, traditional, uin.c_str(), polish, polish, polish);
+      }
       auto started = event("started");
       emit(std::move(started));
     } else if (wire::str(request.get(), "token") != token) {

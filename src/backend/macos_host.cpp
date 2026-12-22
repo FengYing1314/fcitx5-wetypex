@@ -19,6 +19,7 @@
 #include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,7 @@
 #include <malloc.h>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -322,7 +324,11 @@ extern "C" __attribute__((used, noinline)) void shim_objc_message_error(void *, 
 }
 extern "C" void shim_objc_message();
 #if defined(__aarch64__)
+// BTI allows indirect calls and jumps into these bridges when the ELF text
+// is guarded. Use the hint encoding so older processors treat it as a NOP.
+#define WETYPE_ARM_BTI_ENTRY "hint #38\n"
 asm(".text\n.p2align 2\n.global shim_objc_message\nshim_objc_message:\n"
+    WETYPE_ARM_BTI_ENTRY
     "cbnz x0, shim_objc_message_error\nmov x0, #0\nmov x1, #0\n"
     "movi v0.16b, #0\nmovi v1.16b, #0\nmovi v2.16b, #0\nmovi v3.16b, #0\nret\n");
 #else
@@ -1463,9 +1469,11 @@ extern "C" void shim_promise_void_get_future();
 extern "C" void arm_call_get_future(void *, void *, void *);
 asm(".text\n.p2align 2\n"
     ".global shim_promise_void_get_future\nshim_promise_void_get_future:\n"
+    WETYPE_ARM_BTI_ENTRY
     "mov x1, x0\nmov x0, x8\nb shim_promise_void_get_future_impl\n"
     ".global arm_call_get_future\narm_call_get_future:\n"
-    "mov x8, x0\nmov x0, x1\nbr x2\n");
+    WETYPE_ARM_BTI_ENTRY
+    "mov x8, x0\nmov x0, x1\nmov x16, x2\nbr x16\n");
 #else
 #define shim_promise_void_get_future_impl shim_promise_void_get_future
 #endif
@@ -1866,11 +1874,25 @@ extern "C" void *shim_mmap(void *p, size_t n, int prot, int flags, int fd,
 extern "C" void *shim_dlsym(void *h, const char *n) {
   if (h == (void *)-1 || h == (void *)-2 || h == (void *)-3 || h == (void *)-5)
     h = RTLD_DEFAULT;
-  if (!strcmp(n, "__cxa_throw")) {
-    static void *abi = dlopen("libc++abi.so.1", RTLD_NOW);
-    return dlsym(abi, n);
-  }
+  // Match the runtime that allocated the exception and owns its catch stack.
+  // The original core looks up __cxa_throw dynamically.
   return dlsym(h, n);
+}
+// Darwin and the host store one pointer, but libc++ and libstdc++ manage its
+// exception header differently. Keep coroutine exception_ptr operations with
+// the same host runtime as current_exception, including rethrow and cleanup.
+static_assert(sizeof(std::exception_ptr) == sizeof(void *));
+static void shim_exception_copy(std::exception_ptr *out,
+                                const std::exception_ptr *source) noexcept {
+  new (out) std::exception_ptr(*source);
+}
+static std::exception_ptr *shim_exception_assign(
+    std::exception_ptr *out, const std::exception_ptr *source) noexcept {
+  *out = *source;
+  return out;
+}
+static void shim_exception_destroy(std::exception_ptr *value) noexcept {
+  std::destroy_at(value);
 }
 extern "C" void shim_bzero(void *p, size_t n) { memset(p, 0, n); }
 extern "C" int shim_atexit(void (*function)()) { return atexit(function); }
@@ -2109,6 +2131,7 @@ asm(
     ".global shim_tlv\n"
     "shim_tlv:\n"
     ".cfi_startproc\n"
+    WETYPE_ARM_BTI_ENTRY
     "sub sp, sp, #688\n"
     ".cfi_def_cfa_offset 688\n"
     "stp x1, x2, [sp, #0]\n"
@@ -2177,6 +2200,7 @@ asm(
     ".p2align 2\n"
     ".global shim_chkstk\n"
     "shim_chkstk:\n"
+    WETYPE_ARM_BTI_ENTRY
     "mov x16, sp\n"
     "sub x17, sp, x9\n"
     "1: sub x16, x16, #4096\n"
@@ -2313,6 +2337,7 @@ static void *trap(const std::string &n) {
 extern "C" void darwin_arm_return_this();
 asm(".text\n.p2align 2\n.global darwin_arm_return_this\n"
     "darwin_arm_return_this:\n.cfi_startproc\n"
+    WETYPE_ARM_BTI_ENTRY
     "stp x0, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset 30, -8\n"
     "blr x16\nldp x0, x30, [sp], #16\n.cfi_def_cfa_offset 0\nret\n.cfi_endproc\n");
 static void *darwin_constructor(void *target) {
@@ -3158,6 +3183,11 @@ static void *resolve(const std::string &name) {
       {"____chkstk_darwin", (void *)shim_chkstk},
       {"___chkstk_darwin", (void *)shim_chkstk},
       {"_dlsym", (void *)shim_dlsym},
+      {"__ZSt17current_exceptionv", (void *)std::current_exception},
+      {"__ZSt17rethrow_exceptionSt13exception_ptr", (void *)std::rethrow_exception},
+      {"__ZNSt13exception_ptrC1ERKS_", (void *)shim_exception_copy},
+      {"__ZNSt13exception_ptraSERKS_", (void *)shim_exception_assign},
+      {"__ZNSt13exception_ptrD1Ev", (void *)shim_exception_destroy},
       {"_malloc_create_zone", (void *)shim_malloc_create_zone},
       {"_malloc_default_zone", (void *)shim_malloc_default_zone},
       {"_malloc_set_zone_name", (void *)shim_malloc_set_zone_name},

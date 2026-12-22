@@ -50,7 +50,7 @@ Fcitx5 输入插件和 Qt5/Qt6 配置插件安装到 `FCITX_INSTALL_ADDONDIR`，
 
 系统 OpenSSL 低于 3 时（legacy deb），构建私有静态 OpenSSL 3，源码与 SHA-256 固定在 `cmake/BundledOpenSSL.cmake`，许可证随包安装；系统的 OpenSSL 1.1 保持不变。CMake 3.16/3.17 使用 curl 发布源码中的 configure 构建，仍保持 WS/WSS、证书校验和 LTO 隔离。
 
-Arch 包在 `package()` 中为 `locale.so` 和 `wcwss_bridge.so` 设置可执行权限，使 makepkg 能解析其 SONAME 依赖，从而记录实际链接的 OpenSSL ABI。AUR 包在用户机器上针对本地库构建。
+Arch x86-64 的发布包和 AUR 包都使用支持 WS/WSS 的系统 libcurl。`package()` 为 `locale.so` 和 `wcwss_bridge.so` 设置可执行权限，使 makepkg 能记录实际链接的系统库 SONAME。ARM64 使用固定版本的 curl 和按 Apple 字符串布局编译的私有 libc++。两种架构都使用系统 CMake 和 Clang，ARM64 下载的 LLVM 归档提供私有 libc++ 所需的源码与 CMake 模块。
 
 ## ARM64
 
@@ -72,6 +72,8 @@ ARM64 软件包由 `.github/workflows/packages-arm64.yml` 在原生 ARM64 运行
 - `README.md` 中的安装文件名。
 
 源码包和 nFPM 元数据从 CMake 与 `pkgrel` 读取版本，Nix 包也从这两处读取。原版核心更新由 `tools/update_upstream.py` 自动生成上述改动，见[维护者自动化](maintainer-automation.md#规范的更新提交)。
+
+AUR 跟随 GitHub 发布版本。只修改 AUR 的依赖或构建参数时，在 AUR 仓库把 `pkgrel` 增为子修订号，例如 `10.1`，并用 `makepkg --printsrcinfo` 重新生成 `.SRCINFO`。`10` 与 `10.1` 使用同一份源码和 SHA-256，可共用下载缓存。pacman 会依次从 `10` 升到 `10.1`、`11`。重跑 GitHub 的 `10` 发布时会保留 AUR 上的 `10.1`。参见 [Arch PKGBUILD 手册](https://man.archlinux.org/man/PKGBUILD.5.en)。
 
 ## GitHub Release
 

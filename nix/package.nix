@@ -6,6 +6,7 @@
   symlinkJoin,
   cmake,
   ninja,
+  rustc,
   pkg-config,
   kdePackages,
   fcitx5,
@@ -25,6 +26,7 @@
   tzdata,
   pipewire,
   pulseaudio,
+  opencc,
   ffmpeg,
   qemu,
   wl-clipboard,
@@ -90,6 +92,7 @@ let
     ++ lib.optionals enableVoice [
       pipewire
       pulseaudio
+      opencc
       ffmpeg
     ]
   );
@@ -122,6 +125,7 @@ stdenv.mkDerivation {
     ./feature-options.patch
   ]
   ++ lib.optional (!enableWeTypeTheme) ./preserve-desktop-theme.patch;
+  patchFlags = [ "-p1" "--fuzz=0" ];
 
   nativeBuildInputs = [
     cmake
@@ -130,7 +134,7 @@ stdenv.mkDerivation {
     kdePackages.extra-cmake-modules
     kdePackages.wrapQtAppsHook
     python
-  ];
+  ] ++ lib.optional enableVoice rustc;
 
   buildInputs = [
     fcitx5

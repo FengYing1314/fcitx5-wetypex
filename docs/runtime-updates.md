@@ -39,9 +39,13 @@ fcitx5-wetypex-setup --download --accept-upstream-license
 
 `--download` 必须与 `--accept-upstream-license` 一起使用，表示你已阅读并同意原版软件许可。在设置界面首次点击“下载并更新原版核心”时，也会先弹出许可确认。下载的 ZIP 经 SHA-256 校验后缓存到 `~/.cache/fcitx5-wetypex/archives/`。
 
+下载连接中断或过慢时，会保留本次下载已收到的数据，换地址继续，并在完成后校验整个文件。连续六次没有有效进展，或单个 ZIP 的下载超过 30 分钟时，会报告失败。可重新尝试，或按下文导入离线文件；下载失败不会切换当前运行时。
+
 完成后运行 `fcitx5-wetypex-setup --check` 验证，预期结果见[命令参考](#命令参考)。
 
 ## 离线准备
+
+内置下载在官方 CDN 支持稳定的 HTTP Range 时使用四个并发连接。顺序下载会保留已接收的位置并重试。网络很慢时，可以先用支持断点续传的下载器获取兼容清单指定的 ZIP，再按下面的方法导入。归档仍会完整校验 SHA-256。
 
 在可联网的机器上从官方下载服务获取所需 ZIP，复制到目标机器后逐个导入缓存，再准备默认档案：
 
@@ -54,6 +58,8 @@ fcitx5-wetypex-setup --update
 `--cache-archive` 只接受散列出现在兼容清单中的官方 ZIP。默认档案组合了两个官方版本的组件，所以需要导入两个文件；所需 ZIP 的下载地址和 SHA-256 列在已安装的 `runtime-profiles.json` 的 `archives` 中（源码仓库中为 `data/runtime-profiles.json`）。缓存不完整时，`--update` 会报告缺少哪个版本的 ZIP。
 
 也可以直接用 `--archive` 指定单个 ZIP。未同时指定 `--update` 或 `--version` 时，WeTypeX 按 ZIP 的散列选择对应档案；例如只提供 `WeType_2.2.3_657.zip` 会安装 2.2.3.657 档案。
+
+导入失败时，错误会区分归档声明的版本缺少兼容档案、已知版本的 SHA-256 不符以及无法识别归档版本。ZIP 内的版本仅用于诊断，导入仍以兼容清单固定的 SHA-256 为准。
 
 ## 手动更新
 
@@ -86,6 +92,8 @@ fcitx5-wetypex-setup --update --version <版本> --download --accept-upstream-li
 
 设置“升级和反馈”页中的“有新版本时自动更新”（`wetypex.json` 字段 `auto_update`，默认开启）同时控制两层更新。
 
+“适配层更新 → 检查更新”会在设置内显示结果，关闭自动更新后仍可使用。Debian 或 Ubuntu 上会先读取已配置的 APT 索引。APT 提供较新版本时，按提示使用 APT 升级；普通手动安装的 deb 仍可通过 GitHub Release 检查并打开下载页。检查本身不会刷新系统索引、下载安装包或启动原版核心切换。
+
 | | 原版运行时 | 适配层软件包 |
 | --- | --- | --- |
 | 检查内容 | 已安装兼容清单的默认档案是否已安装 | GitHub 上是否有比当前适配层更高的完整正式版本 |
@@ -105,7 +113,11 @@ fcitx5-wetypex-setup --update --version <版本> --download --accept-upstream-li
 
 更新器读取项目的 GitHub Release 列表，跳过草稿和预发布版本，只考虑同时包含本机软件包和 `SHA256SUMS` 的完整发布，从中选择版本号最高的一个。因此重建历史版本或尚未上传完成的发布不会影响选择。本机软件包按 `/etc/os-release` 的发行版类型（Arch、Debian/Ubuntu、Fedora）和 CPU 架构确定；Debian 系 glibc 低于 2.35 时选择 legacy deb。
 
-下载前，更新器先取得 `SHA256SUMS` 中该软件包的 SHA-256；缓存中已有散列相符的同名软件包时直接复用，否则下载并核对，不符即丢弃。通过核对的软件包保存在 `~/.cache/fcitx5-wetypex/updates/`，同一软件包只通知一次。旧版 `notify-send` 不支持操作按钮时，通知显示软件包的完整路径，请用包管理器手动安装。
+下载前，更新器先取得 `SHA256SUMS` 中该软件包的 SHA-256；缓存中已有散列相符的同名软件包时直接复用，否则下载并核对，不符即丢弃。通过核对的软件包保存在 `~/.cache/fcitx5-wetypex/updates/`，同一软件包成功提示后只通知一次。
+
+更新通知中的“安装更新”按钮会启动系统授权和包管理器。`notify-send` 缺失、不支持操作按钮或调用失败时，更新器尝试用 zenity 或 KDialog 显示软件包路径并询问是否安装；KDE 优先使用 KDialog。这两个工具均为可选依赖。选择“稍后”、关闭窗口或等待约两分钟，均不会安装。没有确认窗口工具时，更新器尝试普通通知，显示路径供手动安装；缺少 `pkexec` 或对应包管理器时也只提示手动安装。
+
+所有提示方式都失败时，更新器保留已校验的软件包，一小时后重新尝试提示，也可用下方命令立即重试。重试会复用校验相符的缓存。
 
 立即检查一次，不受开关和检查间隔限制，并再次显示通知：
 
@@ -195,10 +207,12 @@ fcitx5-wetypex-setup --cleanup
 | --- | --- |
 | `runtime-operation.log` | 设置界面启动的后台更新、回退或清理的输出 |
 | `runtime-operation.json` | 后台操作的进度、结果和错误 |
-| `runtime-pending.json` | 已准备但尚未应用的更新；`error` 字段记录应用失败原因 |
+| `runtime-pending.json` | 已准备但尚未应用的更新；`error` 记录失败原因，`blocked_on` 记录正在等待的组件 |
 | `runtime-history.json` | 当前版本代、上一版本代和数据快照 |
 | `runtime-policy.json` | 回退后暂停自动推进的默认版本 |
 | `runtime-transaction.json` | 切换日志；断电等中断后，下次操作先据此恢复 |
+
+激活时会让空闲的语音服务退出，正在录音或识别时则等待。命令返回 `blocked_on: "voice"` 时，先结束语音，再运行 `fcitx5-wetypex-setup --activate-pending` 重试。如果用户的 Fcitx 主题目录不可写，核心仍可激活，`warnings` 会列出跳过的主题和对应目录。
 
 适配层更新器的状态位于 `~/.cache/fcitx5-wetypex/updates/state.json` 和 `runtime-check.json`。
 
